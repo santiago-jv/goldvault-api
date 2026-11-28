@@ -331,7 +331,7 @@ X-API-Key: gv_live_TU_API_KEY</pre>
     "currency": "USD",
     "desc": "Suscripción Claude Pro",
     "category": "Suscripciones",
-    "account": "MORSE"
+    "account": "Morse"
   }'</pre>
 
       <h3>Ejemplo cURL — Consultar resumen del mes</h3>

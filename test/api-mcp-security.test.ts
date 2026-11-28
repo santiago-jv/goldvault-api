@@ -745,7 +745,7 @@ describe('GoldVault API & MCP — Security, Pentesting & Functional QA', () => {
           fx_rate: 4000,
           desc: 'Claude Pro',
           category: 'Suscripciones',
-          account: 'MORSE',
+          account: 'Morse',
           date: '2026-11-28',
         }),
       })

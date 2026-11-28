@@ -174,7 +174,7 @@ export function createGoldVaultMcpServer(version: string, callApi: InternalApiCa
           .trim()
           .max(80)
           .optional()
-          .describe('Payment account or credit card name (e.g. Nequi, Nu Bank, MORSE, ARQ)'),
+          .describe('Payment account or credit card name (e.g. Nequi, Nu Bank, Morse, ARQ)'),
         payment_method: PaymentMethodSchema.optional().describe('account (default) | credit_card'),
         credit_card: z
           .string()
