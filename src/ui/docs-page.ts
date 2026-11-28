@@ -1,0 +1,326 @@
+export interface DocsPageOptions {
+  origin: string;
+  appUrl: string;
+  version: string;
+}
+
+function esc(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+export function renderDocsHtml({ origin, appUrl, version }: DocsPageOptions): string {
+  const apiBase = esc(`${origin}/api/v1`);
+  const mcpUrl = esc(`${origin}/mcp`);
+  const safeAppUrl = esc(appUrl);
+  const safeVersion = esc(version);
+
+  return `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark light" />
+  <title>GoldVault API &amp; MCP — Documentación</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f7f8fa;
+      --card: #ffffff;
+      --card2: #f1f2f6;
+      --txt: #111113;
+      --mut: #525866;
+      --line: rgba(0, 0, 0, 0.09);
+      --acc: #111113;
+      --ink: #ffffff;
+      --blue: #0071e3;
+      --green: #16a34a;
+      --code-bg: #111115;
+      --code-fg: #f5f5f7;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0b0e;
+        --card: #151519;
+        --card2: #1e1e24;
+        --txt: #f5f5f7;
+        --mut: #a8a8b3;
+        --line: rgba(255, 255, 255, 0.12);
+        --acc: #f5f5f7;
+        --ink: #0b0b0e;
+        --blue: #0a84ff;
+        --green: #30d158;
+        --code-bg: #0f0f13;
+        --code-fg: #f5f5f7;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--txt);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap {
+      max-width: 54rem;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: 2rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .badge {
+      width: 2.25rem;
+      height: 2.25rem;
+      border-radius: 0.625rem;
+      background: #0b0b0e;
+      border: 1px solid var(--line);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.45rem 0.9rem;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--txt);
+      text-decoration: none;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+    .pill.primary {
+      background: var(--acc);
+      color: var(--ink);
+      border-color: transparent;
+    }
+    h1 {
+      font-size: clamp(1.75rem, 3vw, 2.5rem);
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+      margin: 0 0 0.75rem;
+    }
+    h2 {
+      font-size: 1.25rem;
+      letter-spacing: -0.02em;
+      margin: 0 0 0.75rem;
+    }
+    h3 {
+      font-size: 0.95rem;
+      margin: 1.25rem 0 0.4rem;
+      color: var(--txt);
+    }
+    p { margin: 0 0 0.9rem; color: var(--mut); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 1.125rem;
+      padding: 1.5rem;
+      margin-bottom: 1.25rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+      gap: 0.75rem;
+      margin-top: 1rem;
+    }
+    .endpoint {
+      background: var(--card2);
+      border-radius: 0.75rem;
+      padding: 0.85rem 1rem;
+      border: 1px solid var(--line);
+    }
+    .method {
+      display: inline-block;
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 0.15rem 0.45rem;
+      border-radius: 0.35rem;
+      background: var(--acc);
+      color: var(--ink);
+      margin-right: 0.4rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    pre {
+      background: var(--code-bg);
+      color: var(--code-fg);
+      border-radius: 0.85rem;
+      padding: 1rem 1.1rem;
+      overflow-x: auto;
+      font-size: 0.82rem;
+      line-height: 1.55;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      margin: 0.65rem 0 1rem;
+    }
+    .inline-code {
+      background: var(--card2);
+      padding: 0.15rem 0.4rem;
+      border-radius: 0.35rem;
+      font-size: 0.85em;
+      color: var(--txt);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+      margin-top: 0.5rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.65rem 0.5rem;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+    th { color: var(--mut); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .status-dot {
+      width: 0.55rem;
+      height: 0.55rem;
+      border-radius: 999px;
+      background: var(--green);
+      display: inline-block;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <div class="brand">
+        <span class="badge" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M5.8 4.2L3 8.8L10.8 20.4L13.5 15.8Z" fill="#F5F5F7"/>
+            <path d="M14.5 4.2L10.9 10.4L13.4 14.4L18 6.6L16.7 4.2Z" fill="#F5F5F7" fill-opacity="0.72"/>
+            <path d="M16.7 4.2H19.6L22 8.4L14.8 20.6H11.4L18.4 8.6Z" fill="#F5F5F7"/>
+          </svg>
+        </span>
+        <span>GoldVault API &amp; MCP</span>
+      </div>
+      <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+        <span class="pill"><span class="status-dot"></span> v${safeVersion}</span>
+        <a class="pill primary" href="${safeAppUrl}" target="_blank" rel="noopener">Abrir GoldVault →</a>
+      </div>
+    </header>
+
+    <h1>Conecta tu agente de IA a GoldVault</h1>
+    <p>
+      Registra gastos, ingresos, ahorros, consulta balances mensuales y gestiona tus metas
+      directamente desde Claude, Antigravity, Cursor o cualquier cliente HTTP usando tu
+      <strong>API Key personal</strong>.
+    </p>
+
+    <section class="card">
+      <h2>1. Autenticación (API Keys por usuario)</h2>
+      <p>
+        Todos los endpoints de <code class="inline-code">/api/v1/*</code> y <code class="inline-code">/mcp</code>
+        son privados. Crea una API Key en <strong>GoldVault → Ajustes → Agentes IA (API y MCP)</strong>.
+        Puedes crear múltiples llaves, definir fecha de expiración y rotarlas o revocarlas en cualquier momento.
+      </p>
+      <p>Envía tu llave en cualquiera de estos headers (nunca en la URL):</p>
+      <pre>Authorization: Bearer gv_live_TU_API_KEY
+# o alternativamente:
+X-API-Key: gv_live_TU_API_KEY</pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Conectar por MCP (Streamable HTTP)</h2>
+      <p>
+        Endpoint MCP: <code class="inline-code">${mcpUrl}</code>. Por debajo, cada herramienta MCP
+        ejecuta las operaciones autenticadas contra la REST API v1 de GoldVault.
+      </p>
+      <h3>Configuración para Claude Desktop / Cursor / Antigravity</h3>
+      <pre>{
+  "mcpServers": {
+    "goldvault": {
+      "url": "${mcpUrl}",
+      "headers": {
+        "Authorization": "Bearer gv_live_TU_API_KEY"
+      }
+    }
+  }
+}</pre>
+      <h3>Herramientas MCP disponibles</h3>
+      <table>
+        <thead>
+          <tr><th>Herramienta</th><th>Descripción</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>get_spaces</code></td><td>Lista tus espacios, categorías, cuentas y presupuestos.</td></tr>
+          <tr><td><code>get_monthly_summary</code></td><td>Resumen del mes: ingresos, gastos, ahorro, disponible y desglose por categoría/cuenta.</td></tr>
+          <tr><td><code>list_movements</code></td><td>Filtra movimientos por mes (<code>ym</code>), tipo, categoría, cuenta o texto.</td></tr>
+          <tr><td><code>create_movement</code></td><td>Registra un gasto, ingreso o ahorro (monto entero en COP).</td></tr>
+          <tr><td><code>update_movement</code></td><td>Actualiza monto, descripción, categoría, cuenta o estado de un movimiento.</td></tr>
+          <tr><td><code>delete_movement</code></td><td>Elimina un movimiento propio por ID.</td></tr>
+          <tr><td><code>list_goals</code></td><td>Lista tus metas de ahorro con progreso acumulado y porcentaje.</td></tr>
+          <tr><td><code>create_goal</code></td><td>Crea una nueva meta de ahorro.</td></tr>
+          <tr><td><code>delete_goal</code></td><td>Elimina una meta propia por ID.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Referencia REST API v1</h2>
+      <p>Base URL: <code class="inline-code">${apiBase}</code></p>
+      <div class="grid">
+        <div class="endpoint"><span class="method">GET</span><code>/spaces</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Espacios, cuentas y categorías</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/summary?ym=2026-11</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Balance y desglose mensual</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/movements</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Listar y filtrar movimientos</p></div>
+        <div class="endpoint"><span class="method">POST</span><code>/movements</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Registrar gasto/ingreso/ahorro</p></div>
+        <div class="endpoint"><span class="method">PATCH</span><code>/movements/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Editar movimiento</p></div>
+        <div class="endpoint"><span class="method">DELETE</span><code>/movements/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Eliminar movimiento</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/goals</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Metas con progreso</p></div>
+        <div class="endpoint"><span class="method">POST</span><code>/goals</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Crear meta de ahorro</p></div>
+      </div>
+
+      <h3>Ejemplo cURL — Registrar un gasto</h3>
+      <pre>curl -X POST "${apiBase}/movements" \\
+  -H "Authorization: Bearer gv_live_TU_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "type": "expense",
+    "amount": 25000,
+    "desc": "Almuerzo ejecutivo",
+    "category": "Comida",
+    "account": "Nequi"
+  }'</pre>
+
+      <h3>Ejemplo cURL — Consultar resumen del mes</h3>
+      <pre>curl "${apiBase}/summary?ym=2026-11" \\
+  -H "Authorization: Bearer gv_live_TU_API_KEY"</pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Seguridad</h2>
+      <p>
+        • Las API Keys se almacenan únicamente como hash <strong>SHA-256</strong> (nunca en texto plano).<br/>
+        • Comparación en tiempo constante, expiración automática y revocación/rotación inmediata.<br/>
+        • Aislamiento estricto por usuario (<code class="inline-code">user_id</code>) en todas las consultas parametrizadas.<br/>
+        • Validación estricta con Zod, límite de 32 KB por payload y rate limiting en el edge de Cloudflare.
+      </p>
+    </section>
+  </main>
+</body>
+</html>`;
+}
