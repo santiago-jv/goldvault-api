@@ -267,12 +267,13 @@ X-API-Key: gv_live_TU_API_KEY</pre>
           <tr><th>Herramienta</th><th>Descripción</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>get_spaces</code></td><td>Lista tus espacios, categorías, cuentas y presupuestos.</td></tr>
-          <tr><td><code>get_monthly_summary</code></td><td>Resumen del mes: ingresos, gastos, ahorro, disponible y desglose por categoría/cuenta.</td></tr>
+          <tr><td><code>get_spaces</code></td><td>Lista tus espacios, categorías, cuentas bancarias, tarjetas de crédito y presupuestos.</td></tr>
+          <tr><td><code>get_monthly_summary</code></td><td>Resumen del mes: ingresos, gastos, ahorro, disponible y desglose por categoría, cuenta y tarjeta de crédito.</td></tr>
           <tr><td><code>list_movements</code></td><td>Filtra movimientos por mes (<code>ym</code>), tipo, categoría, cuenta o texto.</td></tr>
-          <tr><td><code>create_movement</code></td><td>Registra un gasto, ingreso o ahorro en <code>COP</code> o <code>USD</code> (conversión automática a COP con TRM en vivo).</td></tr>
-          <tr><td><code>update_movement</code></td><td>Actualiza monto, descripción, categoría, cuenta o estado de un movimiento.</td></tr>
+          <tr><td><code>create_movement</code></td><td>Registra un gasto, ingreso o ahorro en <code>COP</code> o <code>USD</code>, indicando cuenta bancaria o <code>credit_card</code>.</td></tr>
+          <tr><td><code>update_movement</code></td><td>Actualiza monto, descripción, categoría, cuenta, método de pago o estado de un movimiento.</td></tr>
           <tr><td><code>delete_movement</code></td><td>Elimina un movimiento propio por ID.</td></tr>
+          <tr><td><code>create_credit_card</code></td><td>Crea una nueva tarjeta de crédito por nombre en tu espacio.</td></tr>
           <tr><td><code>list_goals</code></td><td>Lista tus metas de ahorro con progreso acumulado y porcentaje.</td></tr>
           <tr><td><code>create_goal</code></td><td>Crea una nueva meta de ahorro.</td></tr>
           <tr><td><code>delete_goal</code></td><td>Elimina una meta propia por ID.</td></tr>
@@ -292,6 +293,8 @@ X-API-Key: gv_live_TU_API_KEY</pre>
         <div class="endpoint"><span class="method">DELETE</span><code>/movements/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Eliminar movimiento</p></div>
         <div class="endpoint"><span class="method">GET</span><code>/goals</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Metas con progreso</p></div>
         <div class="endpoint"><span class="method">POST</span><code>/goals</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Crear meta de ahorro</p></div>
+        <div class="endpoint"><span class="method">POST</span><code>/credit-cards</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Crear tarjeta de crédito</p></div>
+        <div class="endpoint"><span class="method">DELETE</span><code>/credit-cards/:name</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Eliminar tarjeta de crédito</p></div>
       </div>
 
       <h3>Ejemplo cURL — Registrar un gasto</h3>
@@ -306,6 +309,18 @@ X-API-Key: gv_live_TU_API_KEY</pre>
     "account": "Nequi"
   }'</pre>
 
+      <h3>Ejemplo cURL — Registrar un gasto con Tarjeta de Crédito</h3>
+      <pre>curl -X POST "${apiBase}/movements" \\
+  -H "Authorization: Bearer gv_live_TU_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "type": "expense",
+    "amount": 180000,
+    "desc": "Mercado mensual",
+    "category": "Mercado",
+    "credit_card": "Nu Crédito"
+  }'</pre>
+
       <h3>Ejemplo cURL — Registrar un gasto en USD (conversión automática a COP)</h3>
       <pre>curl -X POST "${apiBase}/movements" \\
   -H "Authorization: Bearer gv_live_TU_API_KEY" \\
@@ -316,7 +331,7 @@ X-API-Key: gv_live_TU_API_KEY</pre>
     "currency": "USD",
     "desc": "Suscripción Claude Pro",
     "category": "Suscripciones",
-    "account": "Dollar App"
+    "account": "MORSE"
   }'</pre>
 
       <h3>Ejemplo cURL — Consultar resumen del mes</h3>

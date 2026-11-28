@@ -208,7 +208,7 @@ export class SupabaseStore implements GoldVaultStore {
 
   async listSpaces(userId: string): Promise<SpaceRecord[]> {
     return this.request<SpaceRecord[]>(
-      `spaces?user_id=eq.${encodeURIComponent(userId)}&select=id,user_id,name,emoji,categories,accounts,sources,frequents,budgets,rec_skipped,updated_at&order=created_at.asc`
+      `spaces?user_id=eq.${encodeURIComponent(userId)}&select=id,user_id,name,emoji,categories,accounts,credit_cards,sources,frequents,budgets,rec_skipped,updated_at&order=created_at.asc`
     );
   }
 
@@ -229,7 +229,7 @@ export class SupabaseStore implements GoldVaultStore {
     params.set('user_id', `eq.${userId}`);
     params.set(
       'select',
-      'id,user_id,space_id,date,type,desc,amount,category,account,status,goal_id,source,orig_currency,orig_amount,fx_rate,auto_bank,auto_raw,auto_reviewed,created_at,updated_at'
+      'id,user_id,space_id,date,type,desc,amount,category,account,payment_method,status,goal_id,source,orig_currency,orig_amount,fx_rate,auto_bank,auto_raw,auto_reviewed,created_at,updated_at'
     );
     params.set('order', 'date.desc,created_at.desc');
     if (filters.spaceId) {

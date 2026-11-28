@@ -318,7 +318,7 @@ describe('GoldVault API & MCP — Security, Pentesting & Functional QA', () => {
     const health = (await healthRes.json()) as { ok: boolean; auth: string; mcp_tools: string[] };
     assert.equal(health.ok, true);
     assert.equal(health.auth, 'api-key');
-    assert.equal(health.mcp_tools.length, 9);
+    assert.equal(health.mcp_tools.length, 10);
   });
 
   it('blocks unauthenticated, query-string, malformed, revoked, expired, and under-scoped API keys', async () => {
@@ -745,7 +745,7 @@ describe('GoldVault API & MCP — Security, Pentesting & Functional QA', () => {
           fx_rate: 4000,
           desc: 'Claude Pro',
           category: 'Suscripciones',
-          account: 'Dollar App',
+          account: 'MORSE',
           date: '2026-11-28',
         }),
       })
@@ -756,5 +756,75 @@ describe('GoldVault API & MCP — Security, Pentesting & Functional QA', () => {
     assert.equal(data.movement.orig_currency, 'USD');
     assert.equal(data.movement.orig_amount, 20.5);
     assert.equal(data.movement.fx_rate, 4000);
+  });
+
+  it('supports credit cards management, credit_card movement shorthand, and summary by_credit_card', async () => {
+    const store = await createSeededStore();
+    const worker = createWorkerHandler(store);
+
+    // 1. Add a credit card via REST
+    const addCardRes = await worker.fetch(
+      new Request('https://api.goldvault.test/api/v1/credit-cards', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${KEY_USER_A}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'Nu Crédito' }),
+      })
+    );
+    assert.equal(addCardRes.status, 201);
+    const addCardData = (await addCardRes.json()) as { credit_cards: string[] };
+    assert.deepEqual(addCardData.credit_cards, ['Nu Crédito']);
+
+    // 2. Record a credit card expense using shorthand (auto-registers new card if unseen)
+    const cardExpRes = await worker.fetch(
+      new Request('https://api.goldvault.test/api/v1/movements', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${KEY_USER_A}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 150000,
+          desc: 'Vuelo nacional',
+          category: 'Transporte',
+          credit_card: 'Visa Bancolombia',
+          date: '2026-11-20',
+        }),
+      })
+    );
+    assert.equal(cardExpRes.status, 201);
+    const cardExpData = (await cardExpRes.json()) as { movement: MovementRecord };
+    assert.equal(cardExpData.movement.payment_method, 'credit_card');
+    assert.equal(cardExpData.movement.account, 'Visa Bancolombia');
+
+    // 3. Summary separates by_credit_card from by_account
+    const sumRes = await worker.fetch(
+      new Request('https://api.goldvault.test/api/v1/summary?ym=2026-11', {
+        headers: { Authorization: `Bearer ${KEY_USER_A}` },
+      })
+    );
+    assert.equal(sumRes.status, 200);
+    const sumData = (await sumRes.json()) as {
+      summary: { by_account: Record<string, number>; by_credit_card: Record<string, number> };
+    };
+    assert.equal(sumData.summary.by_credit_card['Visa Bancolombia'], 150000);
+    assert.equal(sumData.summary.by_account['Visa Bancolombia'], undefined);
+
+    // 4. Delete a credit card
+    const delCardRes = await worker.fetch(
+      new Request(
+        `https://api.goldvault.test/api/v1/credit-cards/${encodeURIComponent('Nu Crédito')}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${KEY_USER_A}` },
+        }
+      )
+    );
+    assert.equal(delCardRes.status, 200);
+    const delCardData = (await delCardRes.json()) as { credit_cards: string[] };
+    assert.deepEqual(delCardData.credit_cards, ['Visa Bancolombia']);
   });
 });

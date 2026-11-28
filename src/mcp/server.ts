@@ -13,6 +13,7 @@ import {
   IsoDateSchema,
   MovementStatusSchema,
   MovementTypeSchema,
+  PaymentMethodSchema,
   SafeIdSchema,
   YearMonthSchema,
 } from '../validation/schemas.js';
@@ -24,6 +25,7 @@ export const MCP_TOOL_NAMES = [
   'create_movement',
   'update_movement',
   'delete_movement',
+  'create_credit_card',
   'list_goals',
   'create_goal',
   'delete_goal',
@@ -64,7 +66,7 @@ export function createGoldVaultMcpServer(version: string, callApi: InternalApiCa
     {
       title: 'List GoldVault Spaces',
       description:
-        'Returns the user financial spaces, available categories, payment accounts, income sources, and monthly category budgets.',
+        'Returns the user financial spaces, available categories, bank accounts, credit cards, income sources, and monthly category budgets.',
       inputSchema: {},
     },
     async () => formatToolResult(await callApi('GET', '/api/v1/spaces'))
@@ -75,7 +77,7 @@ export function createGoldVaultMcpServer(version: string, callApi: InternalApiCa
     {
       title: 'Get Monthly Financial Summary',
       description:
-        'Returns total income, expenses, savings, available balance, pending totals, category breakdown with budget percentages, and spending per account for a given month (YYYY-MM).',
+        'Returns total income, expenses, savings, available balance, pending totals, category breakdown with budget percentages, spending per bank account (by_account), and spending per credit card (by_credit_card) for a given month (YYYY-MM).',
       inputSchema: {
         ym: YearMonthSchema.optional().describe(
           'Month in YYYY-MM format (defaults to current month)'
@@ -172,7 +174,16 @@ export function createGoldVaultMcpServer(version: string, callApi: InternalApiCa
           .trim()
           .max(80)
           .optional()
-          .describe('Payment account (e.g. Nequi, Nu Bank)'),
+          .describe('Payment account or credit card name (e.g. Nequi, Nu Bank, MORSE, ARQ)'),
+        payment_method: PaymentMethodSchema.optional().describe('account (default) | credit_card'),
+        credit_card: z
+          .string()
+          .trim()
+          .max(80)
+          .optional()
+          .describe(
+            'Shorthand: credit card name (sets payment_method to credit_card and auto-registers the card in the space)'
+          ),
         source: z.string().trim().max(80).optional().describe('Income source when type is income'),
         goal_id: SafeIdSchema.optional().describe('Goal ID when type is saving'),
         date: IsoDateSchema.optional().describe('ISO date YYYY-MM-DD (defaults to today)'),
@@ -196,6 +207,7 @@ export function createGoldVaultMcpServer(version: string, callApi: InternalApiCa
         desc: z.string().trim().max(160).nullable().optional(),
         category: z.string().trim().max(80).nullable().optional(),
         account: z.string().trim().max(80).nullable().optional(),
+        payment_method: PaymentMethodSchema.optional(),
         source: z.string().trim().max(80).nullable().optional(),
         goal_id: SafeIdSchema.nullable().optional(),
         status: MovementStatusSchema.optional(),
@@ -216,6 +228,20 @@ export function createGoldVaultMcpServer(version: string, callApi: InternalApiCa
     },
     async ({ id }) =>
       formatToolResult(await callApi('DELETE', `/api/v1/movements/${encodeURIComponent(id)}`))
+  );
+
+  server.registerTool(
+    'create_credit_card',
+    {
+      title: 'Create Credit Card',
+      description:
+        'Adds a new credit card by name to the user space (e.g. "Nu Crédito", "Visa Bancolombia").',
+      inputSchema: {
+        name: z.string().trim().min(1).max(80).describe('Credit card name'),
+        space_id: SafeIdSchema.optional().describe('Optional space ID'),
+      },
+    },
+    async (args) => formatToolResult(await callApi('POST', '/api/v1/credit-cards', args))
   );
 
   server.registerTool(

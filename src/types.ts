@@ -59,6 +59,7 @@ export interface SpaceRecord {
   emoji: string;
   categories: CategoryRecord[];
   accounts: string[];
+  credit_cards?: string[];
   sources: string[];
   frequents?: unknown[];
   budgets: Record<string, number>;
@@ -76,6 +77,7 @@ export interface MovementRecord {
   amount: number;
   category: string | null;
   account: string | null;
+  payment_method?: 'account' | 'credit_card';
   status: 'paid' | 'pending' | 'cancelled';
   goal_id: string | null;
   source: string | null;
@@ -126,4 +128,5 @@ export interface MonthlySummary {
   pending_total: number;
   by_category: CategoryBreakdown[];
   by_account: Record<string, number>;
+  by_credit_card: Record<string, number>;
 }

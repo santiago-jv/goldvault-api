@@ -25,6 +25,7 @@ export const YearMonthSchema = z
 
 export const MovementTypeSchema = z.enum(['expense', 'income', 'saving']);
 export const MovementStatusSchema = z.enum(['paid', 'pending', 'cancelled']);
+export const PaymentMethodSchema = z.enum(['account', 'credit_card']);
 
 const SafeShortTextSchema = z.string().trim().min(1).max(160);
 const SafeOptionalTextSchema = z.string().trim().max(160).optional();
@@ -41,6 +42,8 @@ export const CreateMovementSchema = z
     desc: SafeOptionalTextSchema,
     category: SafeOptionalTextSchema,
     account: SafeOptionalTextSchema,
+    payment_method: PaymentMethodSchema.optional().default('account'),
+    credit_card: SafeOptionalTextSchema,
     source: SafeOptionalTextSchema,
     goal_id: SafeIdSchema.optional(),
     status: MovementStatusSchema.optional().default('paid'),
@@ -62,6 +65,7 @@ export const UpdateMovementSchema = z
     desc: z.string().trim().max(160).nullable().optional(),
     category: z.string().trim().max(80).nullable().optional(),
     account: z.string().trim().max(80).nullable().optional(),
+    payment_method: PaymentMethodSchema.optional(),
     source: z.string().trim().max(80).nullable().optional(),
     goal_id: SafeIdSchema.nullable().optional(),
     status: MovementStatusSchema.optional(),
@@ -112,6 +116,7 @@ export const UpsertSpaceSchema = z
     emoji: z.string().trim().max(16).optional().default('💰'),
     categories: z.array(z.object({ name: z.string().max(80), icon: z.string().max(16) })).max(100),
     accounts: z.array(z.string().max(80)).max(50),
+    credit_cards: z.array(z.string().max(80)).max(50).optional().default([]),
     sources: z.array(z.string().max(80)).max(50),
     frequents: z.array(z.record(z.string(), z.unknown())).max(100).optional().default([]),
     budgets: z.record(z.string(), z.number().int().min(0)).optional().default({}),
@@ -128,6 +133,7 @@ export const UpsertMovementSchema = z
     desc: z.string().trim().max(160).nullable().optional(),
     category: z.string().trim().max(80).nullable().optional(),
     account: z.string().trim().max(80).nullable().optional(),
+    payment_method: PaymentMethodSchema.optional(),
     source: z.string().trim().max(80).nullable().optional(),
     goal_id: SafeIdSchema.nullable().optional(),
     status: MovementStatusSchema.optional().default('paid'),
@@ -164,6 +170,13 @@ export const CreateApiKeySchema = z
       .max(2)
       .optional()
       .default(['read', 'write']),
+  })
+  .strict();
+
+export const CreateCreditCardSchema = z
+  .object({
+    space_id: SafeIdSchema.optional(),
+    name: SafeShortTextSchema,
   })
   .strict();
 

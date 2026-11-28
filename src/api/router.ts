@@ -19,6 +19,7 @@ import type {
 } from '../types.js';
 import {
   CreateApiKeySchema,
+  CreateCreditCardSchema,
   CreateGoalSchema,
   CreateMovementSchema,
   currentIsoDate,
@@ -412,6 +413,70 @@ export async function handleApiRequest(
     return jsonResponse({ ok: true, space: saved }, 200, rate);
   }
 
+  // ── Credit Cards Routes ─────────────────────────────────────────────────────
+
+  if (method === 'POST' && path === '/api/v1/credit-cards') {
+    const bodyResult = await readBoundedJsonBody(request);
+    if (!bodyResult.ok) {
+      return jsonResponse({ ok: false, error: bodyResult.error }, bodyResult.status, rate);
+    }
+    const parsed = CreateCreditCardSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return jsonResponse(
+        { ok: false, error: 'Validation failed', details: parsed.error.flatten().fieldErrors },
+        400,
+        rate
+      );
+    }
+    const spaces = await store.listSpaces(auth.userId);
+    const space = resolveDefaultSpace(spaces, parsed.data.space_id);
+    if (!space) {
+      return jsonResponse({ ok: false, error: 'Space not found for this user.' }, 404, rate);
+    }
+    const existing = Array.isArray(space.credit_cards) ? [...space.credit_cards] : [];
+    const cardName = parsed.data.name.trim();
+    const alreadyExists = existing.some((c) => normalizeQuery(c) === normalizeQuery(cardName));
+    if (!alreadyExists) {
+      existing.push(cardName);
+      await store.upsertSpace({ ...space, credit_cards: existing });
+    }
+    return jsonResponse(
+      { ok: true, space_id: space.id, credit_cards: existing },
+      alreadyExists ? 200 : 201,
+      rate
+    );
+  }
+
+  const delCardMatch = /^\/api\/v1\/credit-cards\/([^/]+)$/.exec(path);
+  if (method === 'DELETE' && delCardMatch?.[1]) {
+    const cardName = decodeURIComponent(delCardMatch[1]).trim();
+    if (!cardName || cardName.length > 80) {
+      return jsonResponse({ ok: false, error: 'Invalid credit card name.' }, 400, rate);
+    }
+    const rawSpace = url.searchParams.get('space_id');
+    let spaceId: string | undefined;
+    if (rawSpace) {
+      const check = SafeIdSchema.safeParse(rawSpace);
+      if (!check.success) {
+        return jsonResponse({ ok: false, error: 'Invalid space_id parameter.' }, 400, rate);
+      }
+      spaceId = check.data;
+    }
+    const spaces = await store.listSpaces(auth.userId);
+    const space = resolveDefaultSpace(spaces, spaceId);
+    if (!space) {
+      return jsonResponse({ ok: false, error: 'Space not found for this user.' }, 404, rate);
+    }
+    const existing = Array.isArray(space.credit_cards) ? space.credit_cards : [];
+    const target = normalizeQuery(cardName);
+    const remaining = existing.filter((c) => normalizeQuery(c) !== target);
+    if (remaining.length === existing.length) {
+      return jsonResponse({ ok: false, error: 'Credit card not found.' }, 404, rate);
+    }
+    await store.upsertSpace({ ...space, credit_cards: remaining });
+    return jsonResponse({ ok: true, space_id: space.id, credit_cards: remaining }, 200, rate);
+  }
+
   // ── Summary Route ───────────────────────────────────────────────────────────
 
   if (method === 'GET' && path === '/api/v1/summary') {
@@ -447,6 +512,7 @@ export async function handleApiRequest(
     let pendingTotal = 0;
     const byCatMap = new Map<string, number>();
     const byAccount: Record<string, number> = {};
+    const byCreditCard: Record<string, number> = {};
 
     for (const m of active) {
       if (m.type === 'income') {
@@ -459,8 +525,13 @@ export async function handleApiRequest(
         byCatMap.set(cat, (byCatMap.get(cat) ?? 0) + m.amount);
       }
       if (m.type !== 'income') {
-        const acc = m.account || 'Sin cuenta';
-        byAccount[acc] = (byAccount[acc] ?? 0) + m.amount;
+        if (m.payment_method === 'credit_card') {
+          const card = m.account || 'Tarjeta de crédito';
+          byCreditCard[card] = (byCreditCard[card] ?? 0) + m.amount;
+        } else {
+          const acc = m.account || 'Sin cuenta';
+          byAccount[acc] = (byAccount[acc] ?? 0) + m.amount;
+        }
         if (m.status === 'pending') {
           pendingCount += 1;
           pendingTotal += m.amount;
@@ -496,6 +567,7 @@ export async function handleApiRequest(
       pending_total: pendingTotal,
       by_category: byCategory,
       by_account: byAccount,
+      by_credit_card: byCreditCard,
     };
 
     return jsonResponse({ ok: true, summary }, 200, rate);
@@ -584,6 +656,25 @@ export async function handleApiRequest(
       ? Math.round(input.amount * (resolvedFxRate ?? DEFAULT_USD_COP_RATE))
       : Math.round(input.amount);
 
+    const hasCardShorthand = Boolean(input.credit_card && input.credit_card.trim().length > 0);
+    const resolvedPaymentMethod: 'account' | 'credit_card' =
+      input.type === 'income' ? 'account' : hasCardShorthand ? 'credit_card' : input.payment_method;
+    const resolvedAccount =
+      resolvedPaymentMethod === 'credit_card'
+        ? input.credit_card?.trim() ||
+          input.account?.trim() ||
+          space.credit_cards?.[0] ||
+          'Tarjeta de crédito'
+        : input.account?.trim() || space.accounts[0] || 'Efectivo';
+
+    if (resolvedPaymentMethod === 'credit_card') {
+      const existingCards = Array.isArray(space.credit_cards) ? [...space.credit_cards] : [];
+      if (!existingCards.some((c) => normalizeQuery(c) === normalizeQuery(resolvedAccount))) {
+        existingCards.push(resolvedAccount);
+        await store.upsertSpace({ ...space, credit_cards: existingCards });
+      }
+    }
+
     const record: MovementRecord = {
       id: generateSecureId('mv'),
       user_id: auth.userId,
@@ -593,7 +684,8 @@ export async function handleApiRequest(
       desc: input.desc ?? null,
       amount: amountCop,
       category: input.type === 'expense' ? (input.category ?? 'Otros') : null,
-      account: input.account ?? space.accounts[0] ?? 'Efectivo',
+      account: resolvedAccount,
+      payment_method: resolvedPaymentMethod,
       status: input.type === 'income' ? 'paid' : input.status,
       goal_id: input.type === 'saving' ? (input.goal_id ?? null) : null,
       source: input.type === 'income' ? (input.source ?? space.sources[0] ?? 'Ingreso') : null,
@@ -638,6 +730,7 @@ export async function handleApiRequest(
         amount: d.amount,
         category: d.category ?? null,
         account: d.account ?? null,
+        payment_method: d.payment_method ?? 'account',
         status: d.status,
         goal_id: d.goal_id ?? null,
         source: d.source ?? null,
