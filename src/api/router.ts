@@ -18,6 +18,7 @@ import type {
   SpaceRecord,
 } from '../types.js';
 import {
+  CreateApiKeySchema,
   CreateGoalSchema,
   CreateMovementSchema,
   currentIsoDate,
@@ -26,6 +27,10 @@ import {
   SafeIdSchema,
   SummaryQuerySchema,
   UpdateMovementSchema,
+  UpsertGoalSchema,
+  UpsertMovementSchema,
+  UpsertProfileSchema,
+  UpsertSpaceSchema,
 } from '../validation/schemas.js';
 
 export interface AuthResult {
@@ -38,25 +43,39 @@ export interface AuthFailure {
   response: Response;
 }
 
+function generateRawApiKey(): string {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-';
+  const bytes = new Uint8Array(40);
+  crypto.getRandomValues(bytes);
+  let token = '';
+  for (const b of bytes) {
+    token += alphabet[b % alphabet.length];
+  }
+  return `gv_live_${token}`;
+}
+
 /**
- * Authenticates an incoming API or MCP request against hashed per-user API keys in Supabase.
- * Enforces format validation, revocation checks, expiration checks, and optional scope checks.
+ * Authenticates incoming requests using either:
+ * 1) A per-user API key (`gv_live_...`) for AI agents / MCP / REST scripts, OR
+ * 2) A Supabase Google OAuth session JWT (`eyJ...`) for the GoldVault client app.
  */
 export async function authenticateRequest(
   request: Request,
   store: GoldVaultStore,
   rate?: RateLimitDecision,
-  requiredScope: 'read' | 'write' = 'read',
+  options: { requiredScope?: 'read' | 'write'; allowJwt?: boolean; requireJwt?: boolean } = {},
   waitUntil?: (promise: Promise<unknown>) => void
 ): Promise<AuthResult | AuthFailure> {
-  const rawKey = extractApiKey(request);
-  if (!rawKey) {
+  const { requiredScope = 'read', allowJwt = true, requireJwt = false } = options;
+  const rawToken = extractApiKey(request);
+  if (!rawToken) {
     return {
       ok: false,
       response: jsonResponse(
         {
           ok: false,
-          error: 'Unauthorized: provide an API key via Authorization: Bearer <key> or X-API-Key.',
+          error:
+            'Unauthorized: provide a Bearer token (API key or Supabase session JWT) or X-API-Key header.',
         },
         401,
         rate
@@ -64,70 +83,126 @@ export async function authenticateRequest(
     };
   }
 
-  if (!API_KEY_PATTERN.test(rawKey)) {
+  // Path A: Per-user API Key (`gv_live_...`)
+  if (rawToken.startsWith('gv_live_')) {
+    if (requireJwt) {
+      return {
+        ok: false,
+        response: jsonResponse(
+          {
+            ok: false,
+            error: 'Forbidden: API key management requires an authenticated user session.',
+          },
+          403,
+          rate
+        ),
+      };
+    }
+
+    if (!API_KEY_PATTERN.test(rawToken)) {
+      return {
+        ok: false,
+        response: jsonResponse(
+          { ok: false, error: 'Unauthorized: invalid API key format.' },
+          401,
+          rate
+        ),
+      };
+    }
+
+    const keyHash = await sha256Hex(rawToken);
+    const record = await store.findApiKeyByHash(keyHash);
+    if (!record) {
+      return {
+        ok: false,
+        response: jsonResponse({ ok: false, error: 'Unauthorized: invalid API key.' }, 401, rate),
+      };
+    }
+
+    if (record.revoked_at) {
+      return {
+        ok: false,
+        response: jsonResponse(
+          { ok: false, error: 'Unauthorized: API key has been revoked.' },
+          401,
+          rate
+        ),
+      };
+    }
+
+    if (record.expires_at && new Date(record.expires_at).getTime() <= Date.now()) {
+      return {
+        ok: false,
+        response: jsonResponse(
+          { ok: false, error: 'Unauthorized: API key has expired.' },
+          401,
+          rate
+        ),
+      };
+    }
+
+    const scopes = Array.isArray(record.scopes) ? record.scopes : ['read', 'write'];
+    if (!scopes.includes(requiredScope)) {
+      return {
+        ok: false,
+        response: jsonResponse(
+          { ok: false, error: `Forbidden: API key lacks required "${requiredScope}" scope.` },
+          403,
+          rate
+        ),
+      };
+    }
+
+    const touch = store.touchApiKeyLastUsed(record.id).catch(() => undefined);
+    if (waitUntil) {
+      waitUntil(touch);
+    }
+
     return {
-      ok: false,
-      response: jsonResponse(
-        { ok: false, error: 'Unauthorized: invalid API key format.' },
-        401,
-        rate
-      ),
+      ok: true,
+      auth: {
+        userId: record.user_id,
+        authMethod: 'api-key',
+        keyId: record.id,
+        keyName: record.name,
+        scopes,
+        rawToken,
+      },
     };
   }
 
-  const keyHash = await sha256Hex(rawKey);
-  const record = await store.findApiKeyByHash(keyHash);
-  if (!record) {
+  // Path B: Supabase Google OAuth Session JWT (used by GoldVault client app)
+  const looksLikeJwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(rawToken);
+  if (allowJwt && looksLikeJwt) {
+    const verified = await store.verifySupabaseJwt(rawToken);
+    if (!verified) {
+      return {
+        ok: false,
+        response: jsonResponse(
+          { ok: false, error: 'Unauthorized: invalid or expired user session.' },
+          401,
+          rate
+        ),
+      };
+    }
     return {
-      ok: false,
-      response: jsonResponse({ ok: false, error: 'Unauthorized: invalid API key.' }, 401, rate),
+      ok: true,
+      auth: {
+        userId: verified.userId,
+        authMethod: 'jwt',
+        scopes: ['read', 'write'],
+        rawToken,
+      },
     };
-  }
-
-  if (record.revoked_at) {
-    return {
-      ok: false,
-      response: jsonResponse(
-        { ok: false, error: 'Unauthorized: API key has been revoked.' },
-        401,
-        rate
-      ),
-    };
-  }
-
-  if (record.expires_at && new Date(record.expires_at).getTime() <= Date.now()) {
-    return {
-      ok: false,
-      response: jsonResponse({ ok: false, error: 'Unauthorized: API key has expired.' }, 401, rate),
-    };
-  }
-
-  const scopes = Array.isArray(record.scopes) ? record.scopes : ['read', 'write'];
-  if (!scopes.includes(requiredScope)) {
-    return {
-      ok: false,
-      response: jsonResponse(
-        { ok: false, error: `Forbidden: API key lacks required "${requiredScope}" scope.` },
-        403,
-        rate
-      ),
-    };
-  }
-
-  const touch = store.touchApiKeyLastUsed(record.id).catch(() => undefined);
-  if (waitUntil) {
-    waitUntil(touch);
   }
 
   return {
-    ok: true,
-    auth: {
-      userId: record.user_id,
-      keyId: record.id,
-      keyName: record.name,
-      scopes,
-      rawApiKey: rawKey,
-    },
+    ok: false,
+    response: jsonResponse(
+      { ok: false, error: 'Unauthorized: invalid API key or session token format.' },
+      401,
+      rate
+    ),
   };
 }
 
@@ -157,20 +232,170 @@ export async function handleApiRequest(
   const method = request.method.toUpperCase();
   const path = url.pathname.replace(/\/+$/, '');
   const requiredScope: 'read' | 'write' = method === 'GET' ? 'read' : 'write';
+  const isApiKeyAdminRoute = path === '/api/v1/api-keys' || path.startsWith('/api/v1/api-keys/');
 
-  const authCheck = await authenticateRequest(request, store, rate, requiredScope, waitUntil);
+  const authCheck = await authenticateRequest(
+    request,
+    store,
+    rate,
+    { requiredScope, allowJwt: true, requireJwt: isApiKeyAdminRoute },
+    waitUntil
+  );
   if (!authCheck.ok) {
     return authCheck.response;
   }
   const { auth } = authCheck;
 
-  // GET /api/v1/spaces
+  // ── Client App Bootstrap & Profile Routes ───────────────────────────────────
+
+  if (method === 'GET' && path === '/api/v1/bootstrap') {
+    const [spaces, goals, movements, profile] = await Promise.all([
+      store.listSpaces(auth.userId),
+      store.listGoals(auth.userId),
+      store.listMovements(auth.userId, { limit: 2000 }),
+      store.getProfile(auth.userId),
+    ]);
+    return jsonResponse({ ok: true, spaces, goals, movements, profile }, 200, rate);
+  }
+
+  if (method === 'PUT' && path === '/api/v1/profile') {
+    const bodyResult = await readBoundedJsonBody(request);
+    if (!bodyResult.ok) {
+      return jsonResponse({ ok: false, error: bodyResult.error }, bodyResult.status, rate);
+    }
+    const parsed = UpsertProfileSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return jsonResponse(
+        { ok: false, error: 'Validation failed', details: parsed.error.flatten().fieldErrors },
+        400,
+        rate
+      );
+    }
+    const profile = await store.upsertProfile({
+      user_id: auth.userId,
+      display_name: parsed.data.display_name ?? null,
+      avatar: parsed.data.avatar ?? null,
+    });
+    return jsonResponse({ ok: true, profile }, 200, rate);
+  }
+
+  // ── Per-User API Keys Management (JWT-only) ─────────────────────────────────
+
+  if (method === 'GET' && path === '/api/v1/api-keys') {
+    const keys = await store.listApiKeys(auth.userId);
+    return jsonResponse({ ok: true, api_keys: keys }, 200, rate);
+  }
+
+  if (method === 'POST' && path === '/api/v1/api-keys') {
+    const bodyResult = await readBoundedJsonBody(request);
+    if (!bodyResult.ok) {
+      return jsonResponse({ ok: false, error: bodyResult.error }, bodyResult.status, rate);
+    }
+    const parsed = CreateApiKeySchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return jsonResponse(
+        { ok: false, error: 'Validation failed', details: parsed.error.flatten().fieldErrors },
+        400,
+        rate
+      );
+    }
+    const rawKey = generateRawApiKey();
+    const keyHash = await sha256Hex(rawKey);
+    const keyPrefix = rawKey.slice(0, 16);
+    const expiresAt =
+      parsed.data.expires_in_days && parsed.data.expires_in_days > 0
+        ? new Date(Date.now() + parsed.data.expires_in_days * 86_400_000).toISOString()
+        : null;
+
+    const created = await store.insertApiKey({
+      user_id: auth.userId,
+      name: parsed.data.name,
+      key_prefix: keyPrefix,
+      key_hash: keyHash,
+      scopes: parsed.data.scopes,
+      expires_at: expiresAt,
+      revoked_at: null,
+    });
+    return jsonResponse({ ok: true, api_key: created, secret: rawKey }, 201, rate);
+  }
+
+  const rotateKeyMatch = /^\/api\/v1\/api-keys\/([^/]+)\/rotate$/.exec(path);
+  if (method === 'POST' && rotateKeyMatch?.[1]) {
+    const idCheck = SafeIdSchema.safeParse(decodeURIComponent(rotateKeyMatch[1]));
+    if (!idCheck.success) {
+      return jsonResponse({ ok: false, error: 'Invalid API key identifier.' }, 400, rate);
+    }
+    const rawKey = generateRawApiKey();
+    const keyHash = await sha256Hex(rawKey);
+    const keyPrefix = rawKey.slice(0, 16);
+    const rotated = await store.rotateApiKey(auth.userId, idCheck.data, keyPrefix, keyHash);
+    if (!rotated) {
+      return jsonResponse({ ok: false, error: 'API key not found.' }, 404, rate);
+    }
+    return jsonResponse({ ok: true, api_key: rotated, secret: rawKey }, 200, rate);
+  }
+
+  const revokeKeyMatch = /^\/api\/v1\/api-keys\/([^/]+)\/revoke$/.exec(path);
+  if (method === 'POST' && revokeKeyMatch?.[1]) {
+    const idCheck = SafeIdSchema.safeParse(decodeURIComponent(revokeKeyMatch[1]));
+    if (!idCheck.success) {
+      return jsonResponse({ ok: false, error: 'Invalid API key identifier.' }, 400, rate);
+    }
+    const revoked = await store.revokeApiKey(auth.userId, idCheck.data);
+    if (!revoked) {
+      return jsonResponse({ ok: false, error: 'API key not found.' }, 404, rate);
+    }
+    return jsonResponse({ ok: true, revoked_id: idCheck.data }, 200, rate);
+  }
+
+  const delKeyMatch = /^\/api\/v1\/api-keys\/([^/]+)$/.exec(path);
+  if (method === 'DELETE' && delKeyMatch?.[1]) {
+    const idCheck = SafeIdSchema.safeParse(decodeURIComponent(delKeyMatch[1]));
+    if (!idCheck.success) {
+      return jsonResponse({ ok: false, error: 'Invalid API key identifier.' }, 400, rate);
+    }
+    const deleted = await store.deleteApiKey(auth.userId, idCheck.data);
+    if (!deleted) {
+      return jsonResponse({ ok: false, error: 'API key not found.' }, 404, rate);
+    }
+    return jsonResponse({ ok: true, deleted_id: idCheck.data }, 200, rate);
+  }
+
+  // ── Spaces Routes ───────────────────────────────────────────────────────────
+
   if (method === 'GET' && path === '/api/v1/spaces') {
     const spaces = await store.listSpaces(auth.userId);
     return jsonResponse({ ok: true, spaces }, 200, rate);
   }
 
-  // GET /api/v1/summary
+  const spaceMatch = /^\/api\/v1\/spaces\/([^/]+)$/.exec(path);
+  if (method === 'PUT' && spaceMatch?.[1]) {
+    const idCheck = SafeIdSchema.safeParse(decodeURIComponent(spaceMatch[1]));
+    if (!idCheck.success) {
+      return jsonResponse({ ok: false, error: 'Invalid space identifier.' }, 400, rate);
+    }
+    const bodyResult = await readBoundedJsonBody(request);
+    if (!bodyResult.ok) {
+      return jsonResponse({ ok: false, error: bodyResult.error }, bodyResult.status, rate);
+    }
+    const parsed = UpsertSpaceSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return jsonResponse(
+        { ok: false, error: 'Validation failed', details: parsed.error.flatten().fieldErrors },
+        400,
+        rate
+      );
+    }
+    const saved = await store.upsertSpace({
+      id: idCheck.data,
+      user_id: auth.userId,
+      ...parsed.data,
+    });
+    return jsonResponse({ ok: true, space: saved }, 200, rate);
+  }
+
+  // ── Summary Route ───────────────────────────────────────────────────────────
+
   if (method === 'GET' && path === '/api/v1/summary') {
     const parsed = SummaryQuerySchema.safeParse({
       ym: url.searchParams.get('ym') ?? undefined,
@@ -258,7 +483,8 @@ export async function handleApiRequest(
     return jsonResponse({ ok: true, summary }, 200, rate);
   }
 
-  // GET /api/v1/movements
+  // ── Movements Routes ────────────────────────────────────────────────────────
+
   if (method === 'GET' && path === '/api/v1/movements') {
     const parsed = ListMovementsQuerySchema.safeParse({
       ym: url.searchParams.get('ym') ?? undefined,
@@ -311,7 +537,6 @@ export async function handleApiRequest(
     return jsonResponse({ ok: true, count: rows.length, movements: rows }, 200, rate);
   }
 
-  // POST /api/v1/movements
   if (method === 'POST' && path === '/api/v1/movements') {
     const bodyResult = await readBoundedJsonBody(request);
     if (!bodyResult.ok) {
@@ -355,7 +580,6 @@ export async function handleApiRequest(
     return jsonResponse({ ok: true, movement: created }, 201, rate);
   }
 
-  // PATCH / DELETE /api/v1/movements/:id
   const movementMatch = /^\/api\/v1\/movements\/([^/]+)$/.exec(path);
   if (movementMatch?.[1]) {
     const idCheck = SafeIdSchema.safeParse(decodeURIComponent(movementMatch[1]));
@@ -363,6 +587,43 @@ export async function handleApiRequest(
       return jsonResponse({ ok: false, error: 'Invalid movement identifier.' }, 400, rate);
     }
     const movementId = idCheck.data;
+
+    if (method === 'PUT') {
+      const bodyResult = await readBoundedJsonBody(request);
+      if (!bodyResult.ok) {
+        return jsonResponse({ ok: false, error: bodyResult.error }, bodyResult.status, rate);
+      }
+      const parsed = UpsertMovementSchema.safeParse(bodyResult.data);
+      if (!parsed.success) {
+        return jsonResponse(
+          { ok: false, error: 'Validation failed', details: parsed.error.flatten().fieldErrors },
+          400,
+          rate
+        );
+      }
+      const d = parsed.data;
+      const saved = await store.upsertMovement({
+        id: movementId,
+        user_id: auth.userId,
+        space_id: d.space_id,
+        date: d.date,
+        type: d.type,
+        desc: d.desc ?? null,
+        amount: d.amount,
+        category: d.category ?? null,
+        account: d.account ?? null,
+        status: d.status,
+        goal_id: d.goal_id ?? null,
+        source: d.source ?? null,
+        orig_currency: d.orig_currency ?? null,
+        orig_amount: d.orig_amount ?? null,
+        fx_rate: d.fx_rate ?? null,
+        auto_bank: d.auto_bank ?? null,
+        auto_raw: d.auto_raw ?? null,
+        auto_reviewed: d.auto_reviewed ?? true,
+      });
+      return jsonResponse({ ok: true, movement: saved }, 200, rate);
+    }
 
     if (method === 'PATCH') {
       const bodyResult = await readBoundedJsonBody(request);
@@ -393,7 +654,8 @@ export async function handleApiRequest(
     }
   }
 
-  // GET /api/v1/goals
+  // ── Goals Routes ────────────────────────────────────────────────────────────
+
   if (method === 'GET' && path === '/api/v1/goals') {
     const rawSpace = url.searchParams.get('space_id');
     let spaceId: string | undefined;
@@ -427,7 +689,6 @@ export async function handleApiRequest(
     return jsonResponse({ ok: true, goals: enriched }, 200, rate);
   }
 
-  // POST /api/v1/goals
   if (method === 'POST' && path === '/api/v1/goals') {
     const bodyResult = await readBoundedJsonBody(request);
     if (!bodyResult.ok) {
@@ -461,18 +722,44 @@ export async function handleApiRequest(
     return jsonResponse({ ok: true, goal: created }, 201, rate);
   }
 
-  // DELETE /api/v1/goals/:id
   const goalMatch = /^\/api\/v1\/goals\/([^/]+)$/.exec(path);
-  if (method === 'DELETE' && goalMatch?.[1]) {
+  if (goalMatch?.[1]) {
     const idCheck = SafeIdSchema.safeParse(decodeURIComponent(goalMatch[1]));
     if (!idCheck.success) {
       return jsonResponse({ ok: false, error: 'Invalid goal identifier.' }, 400, rate);
     }
-    const deleted = await store.deleteGoal(auth.userId, idCheck.data);
-    if (!deleted) {
-      return jsonResponse({ ok: false, error: 'Goal not found.' }, 404, rate);
+
+    if (method === 'PUT') {
+      const bodyResult = await readBoundedJsonBody(request);
+      if (!bodyResult.ok) {
+        return jsonResponse({ ok: false, error: bodyResult.error }, bodyResult.status, rate);
+      }
+      const parsed = UpsertGoalSchema.safeParse(bodyResult.data);
+      if (!parsed.success) {
+        return jsonResponse(
+          { ok: false, error: 'Validation failed', details: parsed.error.flatten().fieldErrors },
+          400,
+          rate
+        );
+      }
+      const saved = await store.upsertGoal({
+        id: idCheck.data,
+        user_id: auth.userId,
+        space_id: parsed.data.space_id,
+        name: parsed.data.name,
+        target: parsed.data.target,
+        achieved_at: parsed.data.achieved_at ?? null,
+      });
+      return jsonResponse({ ok: true, goal: saved }, 200, rate);
     }
-    return jsonResponse({ ok: true, deleted_id: idCheck.data }, 200, rate);
+
+    if (method === 'DELETE') {
+      const deleted = await store.deleteGoal(auth.userId, idCheck.data);
+      if (!deleted) {
+        return jsonResponse({ ok: false, error: 'Goal not found.' }, 404, rate);
+      }
+      return jsonResponse({ ok: true, deleted_id: idCheck.data }, 200, rate);
+    }
   }
 
   return jsonResponse({ ok: false, error: 'API endpoint not found.' }, 404, rate);

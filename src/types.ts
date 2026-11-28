@@ -9,10 +9,11 @@ export interface Env {
 
 export interface AuthContext {
   userId: string;
-  keyId: string;
-  keyName: string;
+  authMethod: 'api-key' | 'jwt';
+  keyId?: string;
+  keyName?: string;
   scopes: string[];
-  rawApiKey: string;
+  rawToken: string;
 }
 
 export interface ApiKeyRecord {
@@ -28,6 +29,24 @@ export interface ApiKeyRecord {
   created_at: string;
 }
 
+export interface PublicApiKeyRecord {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface ProfileRecord {
+  user_id: string;
+  display_name: string | null;
+  avatar: string | null;
+  updated_at?: string;
+}
+
 export interface CategoryRecord {
   name: string;
   icon: string;
@@ -41,7 +60,10 @@ export interface SpaceRecord {
   categories: CategoryRecord[];
   accounts: string[];
   sources: string[];
+  frequents?: unknown[];
   budgets: Record<string, number>;
+  rec_skipped?: string[];
+  updated_at?: string;
 }
 
 export interface MovementRecord {
@@ -60,6 +82,9 @@ export interface MovementRecord {
   orig_currency: string | null;
   orig_amount: number | null;
   fx_rate: number | null;
+  auto_bank?: string | null;
+  auto_raw?: string | null;
+  auto_reviewed?: boolean;
   created_at?: string;
   updated_at?: string;
 }
@@ -72,6 +97,7 @@ export interface GoalRecord {
   target: number;
   achieved_at: string | null;
   created_at?: string;
+  updated_at?: string;
 }
 
 export interface GoalWithProgress extends GoalRecord {

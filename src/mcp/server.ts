@@ -264,7 +264,13 @@ export async function handleMcpRequest(
   waitUntil?: (promise: Promise<unknown>) => void
 ): Promise<Response> {
   // Enforce API Key authentication on every MCP request (not public!)
-  const authCheck = await authenticateRequest(request, store, rate, 'read', waitUntil);
+  const authCheck = await authenticateRequest(
+    request,
+    store,
+    rate,
+    { requiredScope: 'read', allowJwt: false },
+    waitUntil
+  );
   if (!authCheck.ok) {
     return authCheck.response;
   }
@@ -288,7 +294,7 @@ export async function handleMcpRequest(
   }
 
   const origin = new URL(request.url).origin;
-  const rawApiKey = authCheck.auth.rawApiKey;
+  const rawApiKey = authCheck.auth.rawToken;
 
   // Internal API caller: MCP tools always execute through the validated REST API v1 layer
   const callInternalApi: InternalApiCaller = async (method, path, body) => {

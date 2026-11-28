@@ -96,6 +96,74 @@ export const CreateGoalSchema = z
   })
   .strict();
 
+export const UpsertProfileSchema = z
+  .object({
+    display_name: z.string().trim().max(120).nullable().optional(),
+    avatar: z.string().trim().max(500).nullable().optional(),
+  })
+  .strict();
+
+export const UpsertSpaceSchema = z
+  .object({
+    name: SafeShortTextSchema,
+    emoji: z.string().trim().max(16).optional().default('💰'),
+    categories: z.array(z.object({ name: z.string().max(80), icon: z.string().max(16) })).max(100),
+    accounts: z.array(z.string().max(80)).max(50),
+    sources: z.array(z.string().max(80)).max(50),
+    frequents: z.array(z.record(z.string(), z.unknown())).max(100).optional().default([]),
+    budgets: z.record(z.string(), z.number().int().min(0)).optional().default({}),
+    rec_skipped: z.array(z.string().max(80)).max(200).optional().default([]),
+  })
+  .strict();
+
+export const UpsertMovementSchema = z
+  .object({
+    space_id: SafeIdSchema,
+    date: IsoDateSchema,
+    type: MovementTypeSchema,
+    amount: z.number().int().min(0).max(100_000_000_000),
+    desc: z.string().trim().max(160).nullable().optional(),
+    category: z.string().trim().max(80).nullable().optional(),
+    account: z.string().trim().max(80).nullable().optional(),
+    source: z.string().trim().max(80).nullable().optional(),
+    goal_id: SafeIdSchema.nullable().optional(),
+    status: MovementStatusSchema.optional().default('paid'),
+    orig_currency: z
+      .string()
+      .trim()
+      .regex(/^[A-Z]{3}$/)
+      .nullable()
+      .optional(),
+    orig_amount: z.number().positive().max(100_000_000).nullable().optional(),
+    fx_rate: z.number().positive().max(1_000_000).nullable().optional(),
+    auto_bank: z.string().trim().max(60).nullable().optional(),
+    auto_raw: z.string().trim().max(500).nullable().optional(),
+    auto_reviewed: z.boolean().optional(),
+  })
+  .strict();
+
+export const UpsertGoalSchema = z
+  .object({
+    space_id: SafeIdSchema,
+    name: SafeShortTextSchema,
+    target: z.number().int().min(0).max(100_000_000_000),
+    achieved_at: z.string().trim().max(40).nullable().optional(),
+  })
+  .strict();
+
+export const CreateApiKeySchema = z
+  .object({
+    name: z.string().trim().min(1).max(80),
+    expires_in_days: z.number().int().min(1).max(3650).nullable().optional(),
+    scopes: z
+      .array(z.enum(['read', 'write']))
+      .min(1)
+      .max(2)
+      .optional()
+      .default(['read', 'write']),
+  })
+  .strict();
+
 export function currentYearMonth(): string {
   return new Date().toISOString().slice(0, 7);
 }

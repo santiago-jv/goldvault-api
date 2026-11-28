@@ -3,14 +3,29 @@ import { beforeEach, describe, it } from 'node:test';
 import type { GoldVaultStore } from '../src/data/supabase-store.js';
 import { createWorkerHandler } from '../src/index.js';
 import { resetRateLimiterForTests, sha256Hex } from '../src/security/guardrails.js';
-import type { ApiKeyRecord, GoalRecord, MovementRecord, SpaceRecord } from '../src/types.js';
+import type {
+  ApiKeyRecord,
+  GoalRecord,
+  MovementRecord,
+  ProfileRecord,
+  PublicApiKeyRecord,
+  SpaceRecord,
+} from '../src/types.js';
+
+const JWT_USER_A = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyX2EifQ.sigA';
 
 class InMemoryGoldVaultStore implements GoldVaultStore {
   apiKeys: ApiKeyRecord[] = [];
+  profiles: ProfileRecord[] = [];
   spaces: SpaceRecord[] = [];
   movements: MovementRecord[] = [];
   goals: GoalRecord[] = [];
   touchedKeyIds: string[] = [];
+
+  async verifySupabaseJwt(accessToken: string): Promise<{ userId: string } | null> {
+    if (accessToken === JWT_USER_A) return { userId: 'user_a' };
+    return null;
+  }
 
   async findApiKeyByHash(keyHash: string): Promise<ApiKeyRecord | null> {
     return this.apiKeys.find((k) => k.key_hash === keyHash) ?? null;
@@ -20,8 +35,76 @@ class InMemoryGoldVaultStore implements GoldVaultStore {
     this.touchedKeyIds.push(keyId);
   }
 
+  async listApiKeys(userId: string): Promise<PublicApiKeyRecord[]> {
+    return this.apiKeys
+      .filter((k) => k.user_id === userId)
+      .map(({ key_hash: _h, user_id: _u, ...pub }) => pub);
+  }
+
+  async insertApiKey(
+    record: Omit<ApiKeyRecord, 'id' | 'last_used_at' | 'created_at'>
+  ): Promise<PublicApiKeyRecord> {
+    const full: ApiKeyRecord = {
+      ...record,
+      id: `key_${this.apiKeys.length + 1}`,
+      last_used_at: null,
+      created_at: new Date().toISOString(),
+    };
+    this.apiKeys.push(full);
+    const { key_hash: _h, user_id: _u, ...pub } = full;
+    return pub;
+  }
+
+  async rotateApiKey(
+    userId: string,
+    keyId: string,
+    newPrefix: string,
+    newHash: string
+  ): Promise<PublicApiKeyRecord | null> {
+    const idx = this.apiKeys.findIndex((k) => k.user_id === userId && k.id === keyId);
+    if (idx === -1) return null;
+    const updated: ApiKeyRecord = {
+      ...this.apiKeys[idx]!,
+      key_prefix: newPrefix,
+      key_hash: newHash,
+      revoked_at: null,
+    };
+    this.apiKeys[idx] = updated;
+    const { key_hash: _h, user_id: _u, ...pub } = updated;
+    return pub;
+  }
+
+  async revokeApiKey(userId: string, keyId: string): Promise<boolean> {
+    const idx = this.apiKeys.findIndex((k) => k.user_id === userId && k.id === keyId);
+    if (idx === -1) return false;
+    this.apiKeys[idx] = { ...this.apiKeys[idx]!, revoked_at: new Date().toISOString() };
+    return true;
+  }
+
+  async deleteApiKey(userId: string, keyId: string): Promise<boolean> {
+    const before = this.apiKeys.length;
+    this.apiKeys = this.apiKeys.filter((k) => !(k.user_id === userId && k.id === keyId));
+    return this.apiKeys.length < before;
+  }
+
+  async getProfile(userId: string): Promise<ProfileRecord | null> {
+    return this.profiles.find((p) => p.user_id === userId) ?? null;
+  }
+
+  async upsertProfile(profile: ProfileRecord): Promise<ProfileRecord> {
+    this.profiles = this.profiles.filter((p) => p.user_id !== profile.user_id);
+    this.profiles.push(profile);
+    return profile;
+  }
+
   async listSpaces(userId: string): Promise<SpaceRecord[]> {
     return this.spaces.filter((s) => s.user_id === userId);
+  }
+
+  async upsertSpace(space: SpaceRecord): Promise<SpaceRecord> {
+    this.spaces = this.spaces.filter((s) => !(s.user_id === space.user_id && s.id === space.id));
+    this.spaces.push(space);
+    return space;
   }
 
   async listMovements(
@@ -37,6 +120,14 @@ class InMemoryGoldVaultStore implements GoldVaultStore {
   }
 
   async createMovement(movement: MovementRecord): Promise<MovementRecord> {
+    this.movements.push({ ...movement });
+    return movement;
+  }
+
+  async upsertMovement(movement: MovementRecord): Promise<MovementRecord> {
+    this.movements = this.movements.filter(
+      (m) => !(m.user_id === movement.user_id && m.id === movement.id)
+    );
     this.movements.push({ ...movement });
     return movement;
   }
@@ -64,6 +155,12 @@ class InMemoryGoldVaultStore implements GoldVaultStore {
   }
 
   async createGoal(goal: GoalRecord): Promise<GoalRecord> {
+    this.goals.push({ ...goal });
+    return goal;
+  }
+
+  async upsertGoal(goal: GoalRecord): Promise<GoalRecord> {
+    this.goals = this.goals.filter((g) => !(g.user_id === goal.user_id && g.id === goal.id));
     this.goals.push({ ...goal });
     return goal;
   }
@@ -555,5 +652,78 @@ describe('GoldVault API & MCP — Security, Pentesting & Functional QA', () => {
     );
     assert.equal(blocked.status, 429);
     assert.ok(blocked.headers.get('Retry-After'));
+  });
+
+  it('supports Supabase JWT for frontend bootstrap/upserts and JWT-only API key lifecycle', async () => {
+    const store = await createSeededStore();
+    const worker = createWorkerHandler(store);
+
+    // An API key must NOT be allowed to create/manage other API keys (403)
+    const escRes = await worker.fetch(
+      new Request('https://api.goldvault.test/api/v1/api-keys', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${KEY_USER_A}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'Escalated Key' }),
+      })
+    );
+    assert.equal(escRes.status, 403);
+
+    // Supabase JWT can bootstrap the app
+    const bootRes = await worker.fetch(
+      new Request('https://api.goldvault.test/api/v1/bootstrap', {
+        headers: { Authorization: `Bearer ${JWT_USER_A}` },
+      })
+    );
+    assert.equal(bootRes.status, 200);
+    const boot = (await bootRes.json()) as { ok: boolean; spaces: SpaceRecord[] };
+    assert.equal(boot.ok, true);
+    assert.equal(boot.spaces.length, 1);
+
+    // Supabase JWT creates a new API key -> works -> rotates -> old key immediately fails (401), new key works (200)
+    const createKeyRes = await worker.fetch(
+      new Request('https://api.goldvault.test/api/v1/api-keys', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${JWT_USER_A}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'Claude Desktop', expires_in_days: 90 }),
+      })
+    );
+    assert.equal(createKeyRes.status, 201);
+    const created = (await createKeyRes.json()) as {
+      api_key: PublicApiKeyRecord;
+      secret: string;
+    };
+    assert.match(created.secret, /^gv_live_/);
+
+    const rotRes = await worker.fetch(
+      new Request(`https://api.goldvault.test/api/v1/api-keys/${created.api_key.id}/rotate`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${JWT_USER_A}` },
+      })
+    );
+    assert.equal(rotRes.status, 200);
+    const rotated = (await rotRes.json()) as { secret: string };
+    assert.notEqual(rotated.secret, created.secret);
+
+    // Old secret is rejected immediately
+    const oldUse = await worker.fetch(
+      new Request('https://api.goldvault.test/api/v1/spaces', {
+        headers: { Authorization: `Bearer ${created.secret}` },
+      })
+    );
+    assert.equal(oldUse.status, 401);
+
+    // New rotated secret works immediately
+    const newUse = await worker.fetch(
+      new Request('https://api.goldvault.test/api/v1/spaces', {
+        headers: { Authorization: `Bearer ${rotated.secret}` },
+      })
+    );
+    assert.equal(newUse.status, 200);
   });
 });
