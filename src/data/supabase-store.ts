@@ -207,46 +207,85 @@ export class SupabaseStore implements GoldVaultStore {
   }
 
   async listSpaces(userId: string): Promise<SpaceRecord[]> {
-    return this.request<SpaceRecord[]>(
-      `spaces?user_id=eq.${encodeURIComponent(userId)}&select=id,user_id,name,emoji,categories,accounts,credit_cards,sources,frequents,budgets,rec_skipped,updated_at&order=created_at.asc`
-    );
+    try {
+      return await this.request<SpaceRecord[]>(
+        `spaces?user_id=eq.${encodeURIComponent(userId)}&select=id,user_id,name,emoji,categories,accounts,credit_cards,sources,frequents,budgets,rec_skipped,updated_at&order=created_at.asc`
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('credit_cards')) {
+        const legacy = await this.request<SpaceRecord[]>(
+          `spaces?user_id=eq.${encodeURIComponent(userId)}&select=id,user_id,name,emoji,categories,accounts,sources,frequents,budgets,rec_skipped,updated_at&order=created_at.asc`
+        );
+        return legacy.map((s) => ({ ...s, credit_cards: s.credit_cards ?? [] }));
+      }
+      throw err;
+    }
   }
 
   async upsertSpace(space: SpaceRecord): Promise<SpaceRecord> {
-    const rows = await this.request<SpaceRecord[]>('spaces?on_conflict=user_id,id', {
-      method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
-      body: JSON.stringify({ ...space, updated_at: new Date().toISOString() }),
-    });
-    return rows[0] ?? space;
+    try {
+      const rows = await this.request<SpaceRecord[]>('spaces?on_conflict=user_id,id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify({ ...space, updated_at: new Date().toISOString() }),
+      });
+      return rows[0] ?? space;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('credit_cards')) {
+        const { credit_cards: _cards, ...legacySpace } = space;
+        const rows = await this.request<SpaceRecord[]>('spaces?on_conflict=user_id,id', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+          body: JSON.stringify({ ...legacySpace, updated_at: new Date().toISOString() }),
+        });
+        return rows[0] ?? space;
+      }
+      throw err;
+    }
   }
 
   async listMovements(
     userId: string,
     filters: { spaceId?: string; ym?: string; type?: string; status?: string; limit?: number }
   ): Promise<MovementRecord[]> {
-    const params = new URLSearchParams();
-    params.set('user_id', `eq.${userId}`);
-    params.set(
-      'select',
-      'id,user_id,space_id,date,type,desc,amount,category,account,payment_method,status,goal_id,source,orig_currency,orig_amount,fx_rate,auto_bank,auto_raw,auto_reviewed,created_at,updated_at'
-    );
-    params.set('order', 'date.desc,created_at.desc');
-    if (filters.spaceId) {
-      params.set('space_id', `eq.${filters.spaceId}`);
+    const buildParams = (includePaymentMethod: boolean): URLSearchParams => {
+      const params = new URLSearchParams();
+      params.set('user_id', `eq.${userId}`);
+      params.set(
+        'select',
+        includePaymentMethod
+          ? 'id,user_id,space_id,date,type,desc,amount,category,account,payment_method,status,goal_id,source,orig_currency,orig_amount,fx_rate,auto_bank,auto_raw,auto_reviewed,created_at,updated_at'
+          : 'id,user_id,space_id,date,type,desc,amount,category,account,status,goal_id,source,orig_currency,orig_amount,fx_rate,auto_bank,auto_raw,auto_reviewed,created_at,updated_at'
+      );
+      params.set('order', 'date.desc,created_at.desc');
+      if (filters.spaceId) {
+        params.set('space_id', `eq.${filters.spaceId}`);
+      }
+      if (filters.ym) {
+        params.append('date', `gte.${filters.ym}-01`);
+        params.append('date', `lte.${filters.ym}-31`);
+      }
+      if (filters.type) {
+        params.set('type', `eq.${filters.type}`);
+      }
+      if (filters.status) {
+        params.set('status', `eq.${filters.status}`);
+      }
+      params.set('limit', String(filters.limit ?? 500));
+      return params;
+    };
+
+    try {
+      return await this.request<MovementRecord[]>(`movements?${buildParams(true).toString()}`);
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('payment_method')) {
+        const legacy = await this.request<MovementRecord[]>(
+          `movements?${buildParams(false).toString()}`
+        );
+        return legacy.map((m) => ({ ...m, payment_method: m.payment_method ?? 'account' }));
+      }
+      throw err;
     }
-    if (filters.ym) {
-      params.append('date', `gte.${filters.ym}-01`);
-      params.append('date', `lte.${filters.ym}-31`);
-    }
-    if (filters.type) {
-      params.set('type', `eq.${filters.type}`);
-    }
-    if (filters.status) {
-      params.set('status', `eq.${filters.status}`);
-    }
-    params.set('limit', String(filters.limit ?? 500));
-    return this.request<MovementRecord[]>(`movements?${params.toString()}`);
   }
 
   async createMovement(movement: MovementRecord): Promise<MovementRecord> {
