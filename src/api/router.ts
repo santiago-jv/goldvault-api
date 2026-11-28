@@ -222,6 +222,24 @@ function normalizeQuery(text: string): string {
     .trim();
 }
 
+const DEFAULT_USD_COP_RATE = 4200;
+
+async function fetchLiveUsdToCopRate(): Promise<number> {
+  try {
+    const res = await fetch('https://open.er-api.com/v6/latest/USD');
+    if (res.ok) {
+      const json = (await res.json()) as { rates?: { COP?: number } };
+      const cop = json.rates?.COP;
+      if (typeof cop === 'number' && Number.isFinite(cop) && cop > 0) {
+        return cop;
+      }
+    }
+  } catch {
+    // Fallback to default rate if FX provider is unreachable
+  }
+  return DEFAULT_USD_COP_RATE;
+}
+
 export async function handleApiRequest(
   request: Request,
   store: GoldVaultStore,
@@ -558,6 +576,14 @@ export async function handleApiRequest(
       return jsonResponse({ ok: false, error: 'Space not found for this user.' }, 404, rate);
     }
 
+    const isUsd = input.currency === 'USD';
+    const resolvedFxRate = isUsd
+      ? (input.fx_rate ?? (await fetchLiveUsdToCopRate()))
+      : input.fx_rate;
+    const amountCop = isUsd
+      ? Math.round(input.amount * (resolvedFxRate ?? DEFAULT_USD_COP_RATE))
+      : Math.round(input.amount);
+
     const record: MovementRecord = {
       id: generateSecureId('mv'),
       user_id: auth.userId,
@@ -565,15 +591,15 @@ export async function handleApiRequest(
       date: input.date ?? currentIsoDate(),
       type: input.type,
       desc: input.desc ?? null,
-      amount: input.amount,
+      amount: amountCop,
       category: input.type === 'expense' ? (input.category ?? 'Otros') : null,
       account: input.account ?? space.accounts[0] ?? 'Efectivo',
       status: input.type === 'income' ? 'paid' : input.status,
       goal_id: input.type === 'saving' ? (input.goal_id ?? null) : null,
       source: input.type === 'income' ? (input.source ?? space.sources[0] ?? 'Ingreso') : null,
-      orig_currency: input.orig_currency ?? null,
-      orig_amount: input.orig_amount ?? null,
-      fx_rate: input.fx_rate ?? null,
+      orig_currency: isUsd ? 'USD' : (input.orig_currency ?? null),
+      orig_amount: isUsd ? input.amount : (input.orig_amount ?? null),
+      fx_rate: isUsd ? (resolvedFxRate ?? DEFAULT_USD_COP_RATE) : (input.fx_rate ?? null),
     };
 
     const created = await store.createMovement(record);

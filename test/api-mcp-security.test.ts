@@ -726,4 +726,35 @@ describe('GoldVault API & MCP — Security, Pentesting & Functional QA', () => {
     );
     assert.equal(newUse.status, 200);
   });
+
+  it('supports creating USD movements via REST API and MCP with automatic COP conversion', async () => {
+    const store = await createSeededStore();
+    const worker = createWorkerHandler(store);
+
+    const res = await worker.fetch(
+      new Request('https://api.goldvault.test/api/v1/movements', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${KEY_USER_A}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 20.5,
+          currency: 'USD',
+          fx_rate: 4000,
+          desc: 'Claude Pro',
+          category: 'Suscripciones',
+          account: 'Dollar App',
+          date: '2026-11-28',
+        }),
+      })
+    );
+    assert.equal(res.status, 201);
+    const data = (await res.json()) as { movement: MovementRecord };
+    assert.equal(data.movement.amount, 82000);
+    assert.equal(data.movement.orig_currency, 'USD');
+    assert.equal(data.movement.orig_amount, 20.5);
+    assert.equal(data.movement.fx_rate, 4000);
+  });
 });

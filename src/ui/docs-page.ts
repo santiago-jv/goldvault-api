@@ -270,7 +270,7 @@ X-API-Key: gv_live_TU_API_KEY</pre>
           <tr><td><code>get_spaces</code></td><td>Lista tus espacios, categorías, cuentas y presupuestos.</td></tr>
           <tr><td><code>get_monthly_summary</code></td><td>Resumen del mes: ingresos, gastos, ahorro, disponible y desglose por categoría/cuenta.</td></tr>
           <tr><td><code>list_movements</code></td><td>Filtra movimientos por mes (<code>ym</code>), tipo, categoría, cuenta o texto.</td></tr>
-          <tr><td><code>create_movement</code></td><td>Registra un gasto, ingreso o ahorro (monto entero en COP).</td></tr>
+          <tr><td><code>create_movement</code></td><td>Registra un gasto, ingreso o ahorro en <code>COP</code> o <code>USD</code> (conversión automática a COP con TRM en vivo).</td></tr>
           <tr><td><code>update_movement</code></td><td>Actualiza monto, descripción, categoría, cuenta o estado de un movimiento.</td></tr>
           <tr><td><code>delete_movement</code></td><td>Elimina un movimiento propio por ID.</td></tr>
           <tr><td><code>list_goals</code></td><td>Lista tus metas de ahorro con progreso acumulado y porcentaje.</td></tr>
@@ -304,6 +304,19 @@ X-API-Key: gv_live_TU_API_KEY</pre>
     "desc": "Almuerzo ejecutivo",
     "category": "Comida",
     "account": "Nequi"
+  }'</pre>
+
+      <h3>Ejemplo cURL — Registrar un gasto en USD (conversión automática a COP)</h3>
+      <pre>curl -X POST "${apiBase}/movements" \\
+  -H "Authorization: Bearer gv_live_TU_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "type": "expense",
+    "amount": 19.99,
+    "currency": "USD",
+    "desc": "Suscripción Claude Pro",
+    "category": "Suscripciones",
+    "account": "Dollar App"
   }'</pre>
 
       <h3>Ejemplo cURL — Consultar resumen del mes</h3>

@@ -9,6 +9,7 @@ import {
   withStandardHeaders,
 } from '../security/guardrails.js';
 import {
+  CurrencySchema,
   IsoDateSchema,
   MovementStatusSchema,
   MovementTypeSchema,
@@ -139,15 +140,21 @@ export function createGoldVaultMcpServer(version: string, callApi: InternalApiCa
     {
       title: 'Create Movement (Expense, Income, or Saving)',
       description:
-        'Records a new expense, income, or saving transaction in the user GoldVault account. Amount must be a positive integer in COP.',
+        'Records a new expense, income, or saving transaction in GoldVault. Supports COP or USD (when currency is USD, amount can be decimal like 19.99 and is auto-converted to COP using the live or provided fx_rate).',
       inputSchema: {
         type: MovementTypeSchema.describe('expense | income | saving'),
         amount: z
           .number()
-          .int()
           .positive()
           .max(100_000_000_000)
-          .describe('Amount in COP (integer)'),
+          .describe('Amount in COP or USD (decimals allowed for USD, e.g. 19.99)'),
+        currency: CurrencySchema.optional().describe('COP (default) | USD'),
+        fx_rate: z
+          .number()
+          .positive()
+          .max(1_000_000)
+          .optional()
+          .describe('Optional USD->COP exchange rate (auto-fetched live when omitted for USD)'),
         desc: z
           .string()
           .trim()

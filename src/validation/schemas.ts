@@ -29,12 +29,15 @@ export const MovementStatusSchema = z.enum(['paid', 'pending', 'cancelled']);
 const SafeShortTextSchema = z.string().trim().min(1).max(160);
 const SafeOptionalTextSchema = z.string().trim().max(160).optional();
 
+export const CurrencySchema = z.enum(['COP', 'USD']);
+
 export const CreateMovementSchema = z
   .object({
     space_id: SafeIdSchema.optional(),
     date: IsoDateSchema.optional(),
     type: MovementTypeSchema,
-    amount: z.number().int().positive().max(100_000_000_000),
+    amount: z.number().positive().max(100_000_000_000),
+    currency: CurrencySchema.optional().default('COP'),
     desc: SafeOptionalTextSchema,
     category: SafeOptionalTextSchema,
     account: SafeOptionalTextSchema,
