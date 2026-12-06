@@ -1,6 +1,11 @@
-node_modules/
-.wrangler/
-.dev.vars
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vercel/
+.env
+.env.*
 dist/
-*.log
-.DS_Store
+*.egg-info/

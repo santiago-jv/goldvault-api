@@ -1,72 +1,30 @@
-name: CI & Deploy GoldVault API + MCP
+name: CI & Deploy GoldVault API (FastAPI on Vercel)
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_dispatch:
-
-concurrency:
-  group: goldvault-api-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  verify:
+  ci:
     name: Format, Lint, Typecheck & Security Tests
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
         with:
-          node-version: '22'
-          cache: 'npm'
-
+          python-version: "3.12"
       - name: Install dependencies
-        run: npm ci
-
-      - name: Check formatting (Prettier)
-        run: npm run format:check
-
-      - name: Lint TypeScript (ESLint)
-        run: npm run lint
-
-      - name: Typecheck TypeScript
-        run: npm run typecheck
-
-      - name: Run Unit, MCP & Security QA Tests
-        run: npm test
-
-      - name: Dry-run Cloudflare Worker bundle
-        run: npx wrangler deploy --dry-run
-
-  deploy:
-    name: Deploy to Cloudflare Workers (Production)
-    needs: verify
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    environment: production
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Deploy to Cloudflare Workers
-        run: npx wrangler deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: uv sync --frozen --dev || uv sync --dev
+      - name: Check formatting (ruff)
+        run: uv run ruff format --check .
+      - name: Lint (ruff)
+        run: uv run ruff check .
+      - name: Typecheck (mypy)
+        run: uv run mypy app tests
+      - name: Run security, API, and MCP tests
+        run: uv run pytest -v
