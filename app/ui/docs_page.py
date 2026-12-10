@@ -136,8 +136,11 @@ X-API-Key: gv_live_TU_API_KEY</pre>
       <p>Base URL: <code class="inline-code">{api_base}</code></p>
       <div class="grid">
         <div class="endpoint"><span class="method">GET</span><code>/spaces</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Espacios, cuentas y categorías</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/accounts</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Cuentas bancarias del espacio</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/credit-cards</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Tarjetas de crédito del espacio</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/budgets?ym=2026-11</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Presupuestos y gasto por categoría</p></div>
         <div class="endpoint"><span class="method">GET</span><code>/summary?ym=2026-11</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Balance y desglose mensual</p></div>
-        <div class="endpoint"><span class="method">GET</span><code>/movements</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Listar y filtrar movimientos</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/movements?updated_since=…</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Listar, filtrar y sync incremental</p></div>
         <div class="endpoint"><span class="method">POST</span><code>/movements</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Registrar gasto/ingreso/ahorro</p></div>
         <div class="endpoint"><span class="method">PATCH</span><code>/movements/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Editar movimiento</p></div>
         <div class="endpoint"><span class="method">DELETE</span><code>/movements/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Eliminar movimiento</p></div>

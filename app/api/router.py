@@ -31,6 +31,7 @@ from app.validation.schemas import (
     ListMovementsQuery,
     SummaryQuery,
     UpdateMovementInput,
+    UpsertBudgetInput,
     UpsertGoalInput,
     UpsertMovementInput,
     UpsertProfileInput,
@@ -39,6 +40,7 @@ from app.validation.schemas import (
     current_year_month,
     format_validation_errors,
     is_safe_id,
+    is_year_month,
 )
 
 DEFAULT_USD_COP_RATE = 4200.0
@@ -450,7 +452,141 @@ def create_api_router() -> APIRouter:
         saved = await store.upsert_space(space_payload)
         return json_response({"ok": True, "space": saved}, 200, rate)
 
-    # ── Credit Cards Routes ─────────────────────────────────────────────────────
+    # ── Accounts, Credit Cards & Budgets Routes ─────────────────────────────────
+
+    @router.get("/accounts")
+    async def list_accounts(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks)
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        raw_space = request.query_params.get("space_id")
+        if raw_space and not is_safe_id(raw_space):
+            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, raw_space)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        return json_response(
+            {
+                "ok": True,
+                "space_id": space["id"],
+                "accounts": list(space.get("accounts") or []),
+            },
+            200,
+            rate,
+        )
+
+    @router.get("/credit-cards")
+    async def list_credit_cards(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks)
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        raw_space = request.query_params.get("space_id")
+        if raw_space and not is_safe_id(raw_space):
+            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, raw_space)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        return json_response(
+            {
+                "ok": True,
+                "space_id": space["id"],
+                "credit_cards": list(space.get("credit_cards") or []),
+            },
+            200,
+            rate,
+        )
+
+    @router.get("/budgets")
+    async def list_budgets(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks)
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        raw_space = request.query_params.get("space_id")
+        raw_ym = request.query_params.get("ym")
+        if raw_space and not is_safe_id(raw_space):
+            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
+        if raw_ym and not is_year_month(raw_ym):
+            return json_response(
+                {"ok": False, "error": "Month must use YYYY-MM format."}, 400, rate
+            )
+        ym = raw_ym or current_year_month()
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, raw_space)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        rows = await store.list_movements(
+            auth.user_id, space_id=space["id"], ym=ym, movement_type="expense", limit=500
+        )
+        spent_by_cat: dict[str, int] = {}
+        for m in rows:
+            if m.get("status") != "cancelled":
+                cat = m.get("category") or "Otros"
+                spent_by_cat[cat] = spent_by_cat.get(cat, 0) + int(m.get("amount", 0))
+        budgets_map = space.get("budgets") or {}
+        items = []
+        for cat, cap in budgets_map.items():
+            cap_int = int(cap)
+            spent = spent_by_cat.get(cat, 0)
+            items.append(
+                {
+                    "category": cat,
+                    "budget": cap_int,
+                    "spent": spent,
+                    "remaining": cap_int - spent,
+                    "budget_pct": round((spent / cap_int) * 100) if cap_int > 0 else None,
+                }
+            )
+        return json_response(
+            {"ok": True, "space_id": space["id"], "ym": ym, "budgets": items}, 200, rate
+        )
+
+    @router.put("/budgets")
+    async def upsert_budget(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = UpsertBudgetInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        budgets_map = dict(space.get("budgets") or {})
+        if parsed.amount == 0:
+            budgets_map.pop(parsed.category, None)
+        else:
+            budgets_map[parsed.category] = parsed.amount
+        await store.upsert_space({**space, "budgets": budgets_map})
+        return json_response(
+            {"ok": True, "space_id": space["id"], "budgets": budgets_map}, 200, rate
+        )
 
     @router.post("/credit-cards")
     async def create_credit_card(request: Request, background_tasks: BackgroundTasks) -> Response:
@@ -646,8 +782,13 @@ def create_api_router() -> APIRouter:
             ym=filters.ym,
             movement_type=filters.type,
             status=filters.status,
+            updated_since=filters.updated_since,
             limit=filters.limit,
         )
+        if filters.payment_method:
+            rows = [
+                m for m in rows if (m.get("payment_method") or "account") == filters.payment_method
+            ]
         if filters.category:
             target = normalize_query(filters.category)
             rows = [m for m in rows if normalize_query(m.get("category") or "") == target]

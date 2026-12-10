@@ -8,6 +8,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 
+from app.data.supabase_store import month_date_bounds
 from app.main import create_app
 from app.security.guardrails import reset_rate_limiter_for_tests, sha256_hex
 from app.types import (
@@ -139,17 +140,25 @@ class InMemoryGoldVaultStore:
         ym: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
+        updated_since: str | None = None,
         limit: int = 200,
     ) -> list[MovementRecord]:
         rows = [m for m in self.movements if m.get("user_id") == user_id]
         if space_id:
             rows = [m for m in rows if m.get("space_id") == space_id]
         if ym:
-            rows = [m for m in rows if str(m.get("date", "")).startswith(ym)]
+            start_d, end_d = month_date_bounds(ym)
+            rows = [m for m in rows if start_d <= str(m.get("date", "")) <= end_d]
         if movement_type:
             rows = [m for m in rows if m.get("type") == movement_type]
         if status:
             rows = [m for m in rows if m.get("status") == status]
+        if updated_since:
+            rows = [
+                m
+                for m in rows
+                if str(m.get("updated_at") or m.get("created_at") or "") >= updated_since
+            ]
         return rows[:limit]
 
     async def create_movement(self, movement: MovementRecord) -> MovementRecord:
@@ -642,3 +651,75 @@ async def test_credit_cards_management_shorthand_and_summary_breakdown() -> None
         del_card = await client.delete(f"/api/v1/credit-cards/{quote('Nu Crédito')}", headers=auth)
         assert del_card.status_code == 200
         assert del_card.json()["credit_cards"] == ["Visa Bancolombia"]
+
+
+async def test_month_date_bounds_incremental_sync_and_collection_endpoints() -> None:
+    assert month_date_bounds("2026-11") == ("2026-11-01", "2026-11-30")
+    assert month_date_bounds("2026-02") == ("2026-02-01", "2026-02-28")
+    assert month_date_bounds("2024-02") == ("2024-02-01", "2024-02-29")
+    assert month_date_bounds("2026-12") == ("2026-12-01", "2026-12-31")
+
+    store = create_seeded_store()
+    store.movements.extend(
+        [
+            {
+                "id": "mv_old",
+                "user_id": "user_a",
+                "space_id": "space_a",
+                "date": "2026-11-02",
+                "type": "expense",
+                "desc": "Old expense",
+                "amount": 50000,
+                "category": "Mercado",
+                "account": "Nequi",
+                "payment_method": "account",
+                "status": "paid",
+                "updated_at": "2026-11-02T10:00:00Z",
+            },
+            {
+                "id": "mv_new",
+                "user_id": "user_a",
+                "space_id": "space_a",
+                "date": "2026-11-25",
+                "type": "expense",
+                "desc": "Recent expense",
+                "amount": 150000,
+                "category": "Mercado",
+                "account": "Nu Crédito",
+                "payment_method": "credit_card",
+                "status": "paid",
+                "updated_at": "2026-11-25T18:30:00Z",
+            },
+        ]
+    )
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        inc = await client.get("/api/v1/movements?updated_since=2026-11-20T00:00:00Z", headers=auth)
+        assert inc.status_code == 200
+        inc_data = inc.json()
+        assert inc_data["count"] == 1
+        assert inc_data["movements"][0]["id"] == "mv_new"
+
+        accts = await client.get("/api/v1/accounts", headers=auth)
+        assert accts.status_code == 200
+        assert "Morse" in accts.json()["accounts"]
+
+        cards = await client.get("/api/v1/credit-cards", headers=auth)
+        assert cards.status_code == 200
+        assert cards.json()["credit_cards"] == []
+
+        budgets = await client.get("/api/v1/budgets?ym=2026-11", headers=auth)
+        assert budgets.status_code == 200
+        b_item = budgets.json()["budgets"][0]
+        assert b_item["category"] == "Mercado"
+        assert b_item["spent"] == 200000
+        assert b_item["remaining"] == 600000
+        assert b_item["budget_pct"] == 25
+
+        upd_budget = await client.put(
+            "/api/v1/budgets",
+            headers=auth,
+            json={"category": "Transporte", "amount": 300000},
+        )
+        assert upd_budget.status_code == 200
+        assert upd_budget.json()["budgets"]["Transporte"] == 300000

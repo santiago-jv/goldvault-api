@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -19,6 +20,14 @@ from app.types import (
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def month_date_bounds(ym: str) -> tuple[str, str]:
+    """Returns exact inclusive (YYYY-MM-01, YYYY-MM-DD) bounds so 28/29/30-day months never fail in PostgreSQL."""
+    year_str, month_str = ym.split("-")
+    year, month = int(year_str), int(month_str)
+    last_day = calendar.monthrange(year, month)[1]
+    return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last_day:02d}"
 
 
 class SupabaseStore:
@@ -216,6 +225,7 @@ class SupabaseStore:
         ym: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
+        updated_since: str | None = None,
         limit: int = 500,
     ) -> list[MovementRecord]:
         def build_qs(include_payment_method: bool) -> str:
@@ -236,12 +246,15 @@ class SupabaseStore:
             if space_id:
                 params.append(("space_id", f"eq.{space_id}"))
             if ym:
-                params.append(("date", f"gte.{ym}-01"))
-                params.append(("date", f"lte.{ym}-31"))
+                start_date, end_date = month_date_bounds(ym)
+                params.append(("date", f"gte.{start_date}"))
+                params.append(("date", f"lte.{end_date}"))
             if movement_type:
                 params.append(("type", f"eq.{movement_type}"))
             if status:
                 params.append(("status", f"eq.{status}"))
+            if updated_since:
+                params.append(("updated_at", f"gte.{updated_since}"))
             params.append(("limit", str(limit)))
             return urlencode(params)
 

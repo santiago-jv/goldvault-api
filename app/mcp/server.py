@@ -167,7 +167,18 @@ async def _dispatch_tool(
         q = urlencode({k: v for k, v in args.items() if k in {"ym", "space_id"} and v is not None})
         method, path = "GET", f"/api/v1/summary{f'?{q}' if q else ''}"
     elif tool_name == "list_movements":
-        allowed = {"ym", "space_id", "type", "status", "category", "account", "q", "limit"}
+        allowed = {
+            "ym",
+            "space_id",
+            "type",
+            "status",
+            "payment_method",
+            "category",
+            "account",
+            "updated_since",
+            "q",
+            "limit",
+        }
         q = urlencode({k: v for k, v in args.items() if k in allowed and v is not None})
         method, path = "GET", f"/api/v1/movements{f'?{q}' if q else ''}"
     elif tool_name == "create_movement":

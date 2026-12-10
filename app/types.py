@@ -127,6 +127,7 @@ class GoldVaultStore(Protocol):
         ym: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
+        updated_since: str | None = None,
         limit: int = 200,
     ) -> list[MovementRecord]: ...
     async def create_movement(self, movement: MovementRecord) -> MovementRecord: ...

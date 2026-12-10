@@ -8,6 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
 ISO_DATE_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$"
+)
 YEAR_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
 
@@ -88,8 +92,10 @@ class ListMovementsQuery(StrictModel):
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     type: MovementType | None = None
     status: MovementStatus | None = None
+    payment_method: PaymentMethod | None = None
     category: str | None = Field(default=None, max_length=80)
     account: str | None = Field(default=None, max_length=80)
+    updated_since: str | None = Field(default=None, pattern=ISO_DATETIME_RE.pattern)
     q: str | None = Field(default=None, max_length=100)
     limit: int = Field(default=50, ge=1, le=200)
 
@@ -169,3 +175,9 @@ class CreateApiKeyInput(StrictModel):
 class CreateCreditCardInput(StrictModel):
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     name: str = Field(min_length=1, max_length=80)
+
+
+class UpsertBudgetInput(StrictModel):
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+    category: str = Field(min_length=1, max_length=80)
+    amount: int = Field(ge=0, le=100_000_000_000)
