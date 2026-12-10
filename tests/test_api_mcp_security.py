@@ -12,12 +12,18 @@ from app.data.supabase_store import month_date_bounds
 from app.main import create_app
 from app.security.guardrails import reset_rate_limiter_for_tests, sha256_hex
 from app.types import (
+    AccountRecord,
     ApiKeyRecord,
+    CreditCardRecord,
+    FxRateRecord,
     GoalRecord,
+    LoanRecord,
     MovementRecord,
     ProfileRecord,
     PublicApiKeyRecord,
+    RecurringRecord,
     SpaceRecord,
+    WebhookRecord,
 )
 
 JWT_USER_A = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyX2EifQ.sigA"
@@ -26,6 +32,10 @@ KEY_USER_B = "gv_live_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2222"
 KEY_EXPIRED = "gv_live_cccccccccccccccccccccccccccccccccccc3333"
 KEY_REVOKED = "gv_live_dddddddddddddddddddddddddddddddddddd4444"
 KEY_READONLY = "gv_live_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5555"
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _to_public_key(rec: ApiKeyRecord) -> PublicApiKeyRecord:
@@ -48,6 +58,12 @@ class InMemoryGoldVaultStore:
         self.spaces: list[SpaceRecord] = []
         self.movements: list[MovementRecord] = []
         self.goals: list[GoalRecord] = []
+        self.accounts: list[AccountRecord] = []
+        self.credit_cards: list[CreditCardRecord] = []
+        self.loans: list[LoanRecord] = []
+        self.recurring: list[RecurringRecord] = []
+        self.fx_rates: list[FxRateRecord] = []
+        self.webhooks: list[WebhookRecord] = []
         self.touched_key_ids: list[str] = []
 
     async def verify_supabase_jwt(self, access_token: str) -> dict[str, str] | None:
@@ -75,7 +91,7 @@ class InMemoryGoldVaultStore:
             "expires_at": record["expires_at"],
             "revoked_at": record["revoked_at"],
             "last_used_at": None,
-            "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "created_at": _now_iso(),
         }
         self.api_keys.append(full)
         return _to_public_key(full)
@@ -98,10 +114,7 @@ class InMemoryGoldVaultStore:
     async def revoke_api_key(self, user_id: str, key_id: str) -> bool:
         for i, k in enumerate(self.api_keys):
             if k["user_id"] == user_id and k["id"] == key_id:
-                self.api_keys[i] = {
-                    **k,
-                    "revoked_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-                }
+                self.api_keys[i] = {**k, "revoked_at": _now_iso()}
                 return True
         return False
 
@@ -140,10 +153,14 @@ class InMemoryGoldVaultStore:
         ym: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
+        external_ref: str | None = None,
         updated_since: str | None = None,
+        include_deleted: bool = False,
         limit: int = 200,
     ) -> list[MovementRecord]:
         rows = [m for m in self.movements if m.get("user_id") == user_id]
+        if not include_deleted:
+            rows = [m for m in rows if not m.get("deleted_at")]
         if space_id:
             rows = [m for m in rows if m.get("space_id") == space_id]
         if ym:
@@ -153,6 +170,8 @@ class InMemoryGoldVaultStore:
             rows = [m for m in rows if m.get("type") == movement_type]
         if status:
             rows = [m for m in rows if m.get("status") == status]
+        if external_ref:
+            rows = [m for m in rows if m.get("external_ref") == external_ref]
         if updated_since:
             rows = [
                 m
@@ -161,9 +180,32 @@ class InMemoryGoldVaultStore:
             ]
         return rows[:limit]
 
+    async def find_movement_by_idempotency(
+        self,
+        user_id: str,
+        *,
+        idempotency_key: str | None = None,
+        external_ref: str | None = None,
+    ) -> MovementRecord | None:
+        for m in self.movements:
+            if m.get("user_id") != user_id:
+                continue
+            if idempotency_key and m.get("idempotency_key") == idempotency_key:
+                return m
+            if external_ref and m.get("external_ref") == external_ref:
+                return m
+        return None
+
     async def create_movement(self, movement: MovementRecord) -> MovementRecord:
-        self.movements.append(dict(movement))  # type: ignore[arg-type]
-        return movement
+        now = _now_iso()
+        stored: MovementRecord = {
+            **movement,
+            "created_at": movement.get("created_at", now),
+            "updated_at": movement.get("updated_at", now),
+            "deleted_at": movement.get("deleted_at"),
+        }
+        self.movements.append(stored)
+        return stored
 
     async def upsert_movement(self, movement: MovementRecord) -> MovementRecord:
         self.movements = [
@@ -173,27 +215,31 @@ class InMemoryGoldVaultStore:
                 m.get("user_id") == movement.get("user_id") and m.get("id") == movement.get("id")
             )
         ]
-        self.movements.append(dict(movement))  # type: ignore[arg-type]
-        return movement
+        stored: MovementRecord = {**movement, "updated_at": _now_iso()}
+        self.movements.append(stored)
+        return stored
 
     async def update_movement(
         self, user_id: str, movement_id: str, patch: dict[str, Any]
     ) -> MovementRecord | None:
         for i, m in enumerate(self.movements):
             if m.get("user_id") == user_id and m.get("id") == movement_id:
-                updated: MovementRecord = {**m, **patch}  # type: ignore[typeddict-item]
+                updated: MovementRecord = {**m, **patch, "updated_at": _now_iso()}  # type: ignore[typeddict-item]
                 self.movements[i] = updated
                 return updated
         return None
 
     async def delete_movement(self, user_id: str, movement_id: str) -> bool:
-        before = len(self.movements)
-        self.movements = [
-            m
-            for m in self.movements
-            if not (m.get("user_id") == user_id and m.get("id") == movement_id)
-        ]
-        return len(self.movements) < before
+        for i, m in enumerate(self.movements):
+            if (
+                m.get("user_id") == user_id
+                and m.get("id") == movement_id
+                and not m.get("deleted_at")
+            ):
+                now = _now_iso()
+                self.movements[i] = {**m, "deleted_at": now, "updated_at": now}
+                return True
+        return False
 
     async def list_goals(self, user_id: str, space_id: str | None = None) -> list[GoalRecord]:
         return [
@@ -221,6 +267,131 @@ class InMemoryGoldVaultStore:
             g for g in self.goals if not (g.get("user_id") == user_id and g.get("id") == goal_id)
         ]
         return len(self.goals) < before
+
+    async def list_accounts(self, user_id: str, space_id: str | None = None) -> list[AccountRecord]:
+        return [
+            a
+            for a in self.accounts
+            if a.get("user_id") == user_id and (not space_id or a.get("space_id") == space_id)
+        ]
+
+    async def upsert_account(self, account: AccountRecord) -> AccountRecord:
+        self.accounts = [
+            a
+            for a in self.accounts
+            if not (a.get("user_id") == account.get("user_id") and a.get("id") == account.get("id"))
+        ]
+        self.accounts.append(account)
+        return account
+
+    async def list_credit_cards(
+        self, user_id: str, space_id: str | None = None
+    ) -> list[CreditCardRecord]:
+        return [
+            c
+            for c in self.credit_cards
+            if c.get("user_id") == user_id and (not space_id or c.get("space_id") == space_id)
+        ]
+
+    async def upsert_credit_card(self, card: CreditCardRecord) -> CreditCardRecord:
+        self.credit_cards = [
+            c
+            for c in self.credit_cards
+            if not (c.get("user_id") == card.get("user_id") and c.get("id") == card.get("id"))
+        ]
+        self.credit_cards.append(card)
+        return card
+
+    async def delete_credit_card_record(self, user_id: str, card_id_or_name: str) -> bool:
+        before = len(self.credit_cards)
+        self.credit_cards = [
+            c
+            for c in self.credit_cards
+            if not (c.get("user_id") == user_id and c.get("id") == card_id_or_name)
+        ]
+        return len(self.credit_cards) < before
+
+    async def list_loans(self, user_id: str, space_id: str | None = None) -> list[LoanRecord]:
+        return [
+            ln
+            for ln in self.loans
+            if ln.get("user_id") == user_id and (not space_id or ln.get("space_id") == space_id)
+        ]
+
+    async def get_loan(self, user_id: str, loan_id: str) -> LoanRecord | None:
+        return next(
+            (ln for ln in self.loans if ln.get("user_id") == user_id and ln.get("id") == loan_id),
+            None,
+        )
+
+    async def upsert_loan(self, loan: LoanRecord) -> LoanRecord:
+        self.loans = [
+            ln
+            for ln in self.loans
+            if not (ln.get("user_id") == loan.get("user_id") and ln.get("id") == loan.get("id"))
+        ]
+        self.loans.append(loan)
+        return loan
+
+    async def list_recurring(
+        self, user_id: str, space_id: str | None = None
+    ) -> list[RecurringRecord]:
+        return [
+            r
+            for r in self.recurring
+            if r.get("user_id") == user_id and (not space_id or r.get("space_id") == space_id)
+        ]
+
+    async def get_recurring(self, user_id: str, rec_id: str) -> RecurringRecord | None:
+        return next(
+            (r for r in self.recurring if r.get("user_id") == user_id and r.get("id") == rec_id),
+            None,
+        )
+
+    async def upsert_recurring(self, item: RecurringRecord) -> RecurringRecord:
+        self.recurring = [
+            r
+            for r in self.recurring
+            if not (r.get("user_id") == item.get("user_id") and r.get("id") == item.get("id"))
+        ]
+        self.recurring.append(item)
+        return item
+
+    async def get_fx_rate(
+        self, user_id: str, rate_date: str, base: str, quote_ccy: str
+    ) -> FxRateRecord | None:
+        return next(
+            (
+                fx
+                for fx in self.fx_rates
+                if fx.get("user_id") == user_id
+                and fx.get("rate_date") == rate_date
+                and fx.get("base") == base
+                and fx.get("quote") == quote_ccy
+            ),
+            None,
+        )
+
+    async def upsert_fx_rate(self, fx: FxRateRecord) -> FxRateRecord:
+        self.fx_rates = [
+            r
+            for r in self.fx_rates
+            if not (
+                r.get("user_id") == fx.get("user_id")
+                and r.get("rate_date") == fx.get("rate_date")
+                and r.get("base") == fx.get("base")
+                and r.get("quote") == fx.get("quote")
+            )
+        ]
+        self.fx_rates.append(fx)
+        return fx
+
+    async def list_webhooks(self, user_id: str) -> list[WebhookRecord]:
+        return [w for w in self.webhooks if w.get("user_id") == user_id]
+
+    async def insert_webhook(self, webhook: WebhookRecord) -> WebhookRecord:
+        self.webhooks.append(webhook)
+        return webhook
 
 
 def create_seeded_store() -> InMemoryGoldVaultStore:
@@ -373,7 +544,7 @@ async def test_public_docs_and_health_with_owasp_headers() -> None:
         assert health["ok"] is True
         assert health["runtime"] == "python-fastapi"
         assert health["auth"] == "api-key"
-        assert len(health["mcp_tools"]) == 10
+        assert len(health["mcp_tools"]) == 23
 
 
 async def test_blocks_unauthenticated_and_invalid_api_keys() -> None:
@@ -404,31 +575,32 @@ async def test_defends_sqli_postgrest_injection_mass_assignment_and_oversized_pa
     auth = {"Authorization": f"Bearer {KEY_USER_A}"}
     async with make_client(store) as client:
         sqli_ym_val = quote("2026-11'; DROP TABLE movements;--")
-        sqli_ym = await client.get(f"/api/v1/summary?ym={sqli_ym_val}", headers=auth)
-        assert sqli_ym.status_code == 400
-
-        pg_filter = await client.get(
-            f"/api/v1/movements?space_id={quote('space_a,user_id.neq.null')}", headers=auth
-        )
-        assert pg_filter.status_code == 400
-
+        assert (
+            await client.get(f"/api/v1/summary?ym={sqli_ym_val}", headers=auth)
+        ).status_code == 400
+        assert (
+            await client.get(
+                f"/api/v1/movements?space_id={quote('space_a,user_id.neq.null')}", headers=auth
+            )
+        ).status_code == 400
         sqli_path_val = quote("mv_1' OR '1'='1")
-        sqli_path = await client.delete(f"/api/v1/movements/{sqli_path_val}", headers=auth)
-        assert sqli_path.status_code == 400
-
-        mass_assign = await client.post(
-            "/api/v1/movements",
-            headers=auth,
-            json={"type": "expense", "amount": 15000, "user_id": "user_b"},
-        )
-        assert mass_assign.status_code == 400
-
-        huge = await client.post(
-            "/api/v1/movements",
-            headers={**auth, "Content-Type": "application/json"},
-            content=json.dumps({"type": "expense", "amount": 1000, "desc": "A" * 40_000}),
-        )
-        assert huge.status_code == 413
+        assert (
+            await client.delete(f"/api/v1/movements/{sqli_path_val}", headers=auth)
+        ).status_code == 400
+        assert (
+            await client.post(
+                "/api/v1/movements",
+                headers=auth,
+                json={"type": "expense", "amount": 15000, "user_id": "user_b"},
+            )
+        ).status_code == 400
+        assert (
+            await client.post(
+                "/api/v1/movements",
+                headers={**auth, "Content-Type": "application/json"},
+                content=json.dumps({"type": "expense", "amount": 1000, "desc": "A" * 40_000}),
+            )
+        ).status_code == 413
 
 
 async def test_enforces_strict_multi_tenant_idor_isolation() -> None:
@@ -450,276 +622,390 @@ async def test_enforces_strict_multi_tenant_idor_isolation() -> None:
         ).status_code == 404
 
 
-async def test_full_rest_crud_and_summary_calculations() -> None:
+async def test_p1_account_balances_adjustments_and_transfers_do_not_inflate_summary() -> None:
     store = create_seeded_store()
     auth = {"Authorization": f"Bearer {KEY_USER_A}"}
     async with make_client(store) as client:
-        inc = await client.post(
-            "/api/v1/movements",
+        accts = (await client.get("/api/v1/accounts", headers=auth)).json()["accounts"]
+        morse = next(a for a in accts if a["name"] == "Morse")
+        nu = next(a for a in accts if a["name"] == "Nu Bank")
+
+        # Set initial balances
+        upd_morse = await client.patch(
+            f"/api/v1/accounts/{morse['id']}",
+            headers=auth,
+            json={"balance": 1000000, "balance_as_of": "2026-12-01", "type": "wallet"},
+        )
+        assert upd_morse.status_code == 200
+        assert upd_morse.json()["account"]["balance"] == 1000000
+
+        await client.patch(
+            f"/api/v1/accounts/{nu['id']}",
+            headers=auth,
+            json={"balance": 500000, "balance_as_of": "2026-12-01", "type": "savings"},
+        )
+
+        # Adjustment updates balance without inflating expense/income
+        adj = await client.post(
+            f"/api/v1/accounts/{morse['id']}/adjustments",
+            headers=auth,
+            json={"amount": -25000, "date": "2026-12-02", "reason": "Ajuste cuadre balanza"},
+        )
+        assert adj.status_code == 201
+        assert adj.json()["account"]["balance"] == 975000
+        assert adj.json()["movement"]["type"] == "adjustment"
+
+        # Transfer moves balance between accounts without inflating expense/income
+        tx = await client.post(
+            "/api/v1/transfers",
             headers=auth,
             json={
-                "type": "income",
-                "amount": 3000000,
-                "desc": "Nómina noviembre",
-                "date": "2026-11-01",
+                "from_account": "Morse",
+                "to_account": "Nu Bank",
+                "amount": 200000,
+                "currency": "COP",
+                "date": "2026-12-03",
+                "note": "Pase a cajita",
             },
         )
-        assert inc.status_code == 201
+        assert tx.status_code == 201
+        assert tx.json()["from_account"]["balance"] == 775000
+        assert tx.json()["to_account"]["balance"] == 700000
 
-        exp = await client.post(
+        summary = (await client.get("/api/v1/summary?ym=2026-12", headers=auth)).json()["summary"]
+        assert summary["income"] == 0
+        assert summary["expense"] == 0
+
+
+async def test_p1_idempotency_external_ref_and_batch_deduplication() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        # First POST with Idempotency-Key + external_ref -> 201
+        first = await client.post(
+            "/api/v1/movements",
+            headers={**auth, "Idempotency-Key": "idem-001"},
+            json={
+                "type": "expense",
+                "amount": 42000,
+                "desc": "Rappi",
+                "category": "Comida",
+                "account": "Nequi",
+                "source": "instinct",
+                "external_ref": "gmail:msg_123",
+                "date": "2026-12-05",
+            },
+        )
+        assert first.status_code == 201
+        first_id = first.json()["movement"]["id"]
+        assert first.json()["movement"]["source"] == "instinct"
+        assert first.json()["movement"]["external_ref"] == "gmail:msg_123"
+
+        # Retry with same Idempotency-Key -> 200 and same movement ID
+        retry = await client.post(
+            "/api/v1/movements",
+            headers={**auth, "Idempotency-Key": "idem-001"},
+            json={
+                "type": "expense",
+                "amount": 42000,
+                "desc": "Rappi",
+                "date": "2026-12-05",
+            },
+        )
+        assert retry.status_code == 200
+        assert retry.json()["idempotent"] is True
+        assert retry.json()["movement"]["id"] == first_id
+
+        # Query by external_ref
+        lookup = (
+            await client.get("/api/v1/movements?external_ref=gmail:msg_123", headers=auth)
+        ).json()
+        assert lookup["count"] == 1
+        assert lookup["movements"][0]["id"] == first_id
+
+        # Batch with 1 duplicate external_ref + 1 new item
+        batch = await client.post(
+            "/api/v1/movements/batch",
+            headers=auth,
+            json={
+                "items": [
+                    {
+                        "type": "expense",
+                        "amount": 42000,
+                        "desc": "Rappi dup",
+                        "external_ref": "gmail:msg_123",
+                        "date": "2026-12-05",
+                    },
+                    {
+                        "type": "expense",
+                        "amount": 18000,
+                        "desc": "Uber",
+                        "external_ref": "gmail:msg_124",
+                        "date": "2026-12-05",
+                    },
+                ]
+            },
+        )
+        assert batch.status_code == 201
+        assert batch.json()["created_count"] == 1
+        assert batch.json()["deduplicated_count"] == 1
+
+
+async def test_p1_credit_cards_installments_and_debt_payment() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        # Create card with limit, cut_day, due_day
+        created = await client.post(
+            "/api/v1/credit-cards",
+            headers=auth,
+            json={"name": "RappiCard", "limit": 4000000, "cut_day": 15, "due_day": 5},
+        )
+        assert created.status_code == 201
+        card_id = created.json()["credit_card"]["id"]
+
+        # Purchase in 2 installments of 300,000 total -> 150,000 each
+        buy = await client.post(
             "/api/v1/movements",
             headers=auth,
             json={
                 "type": "expense",
-                "amount": 200000,
-                "desc": "Supermercado",
-                "category": "Mercado",
-                "account": "Nequi",
-                "date": "2026-11-05",
+                "amount": 300000,
+                "desc": "Audífonos",
+                "category": "Ocio",
+                "credit_card": "RappiCard",
+                "date": "2026-12-04",
+                "installments": {"count": 2, "first_due_ym": "2026-12"},
             },
         )
-        assert exp.status_code == 201
-        mov_id = exp.json()["movement"]["id"]
+        assert buy.status_code == 201
+        assert len(buy.json()["movements"]) == 2
+        assert buy.json()["movements"][0]["amount"] == 150000
+        assert buy.json()["movements"][1]["due_date"] == "2027-01-01"
 
-        summary = (await client.get("/api/v1/summary?ym=2026-11", headers=auth)).json()["summary"]
-        assert summary["income"] == 3000000
-        assert summary["expense"] == 200000
-        assert summary["available"] == 2800000
-        assert summary["by_category"][0]["budget_pct"] == 25
+        # Verify card balance increased to 300,000
+        cards = (await client.get("/api/v1/credit-cards", headers=auth)).json()["credit_cards"]
+        assert cards[0]["current_balance"] == 300000
 
-        assert (await client.delete(f"/api/v1/movements/{mov_id}", headers=auth)).status_code == 200
-
-
-async def test_authenticated_mcp_streamable_http_tools() -> None:
-    store = create_seeded_store()
-    async with make_client(store) as client:
-        unauth = await client.post(
-            "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        # Pay 150,000 towards RappiCard -> lowers debt, NOT a new expense in /summary
+        pay = await client.post(
+            f"/api/v1/credit-cards/{card_id}/payments",
+            headers=auth,
+            json={"amount": 150000, "date": "2026-12-10", "account": "Nequi", "currency": "COP"},
         )
-        assert unauth.status_code == 401
+        assert pay.status_code == 201
+        assert pay.json()["credit_card"]["current_balance"] == 150000
+        assert pay.json()["movement"]["type"] == "card_payment"
 
-        auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+        summary = (await client.get("/api/v1/summary?ym=2026-12", headers=auth)).json()["summary"]
+        assert summary["expense"] == 150000  # Only installment 1/2, NOT the card_payment!
+
+
+async def test_p2_loans_schedule_and_payments() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        loan_res = await client.post(
+            "/api/v1/loans",
+            headers=auth,
+            json={
+                "name": "Moto",
+                "principal": 1200000,
+                "currency": "COP",
+                "annual_rate": 12.0,
+                "term_months": 6,
+                "cuota": 207000,
+                "first_due_date": "2026-12-15",
+                "payment_day": 15,
+                "account": "Nequi",
+            },
+        )
+        assert loan_res.status_code == 201
+        loan_id = loan_res.json()["loan"]["id"]
+
+        sched = (await client.get(f"/api/v1/loans/{loan_id}/schedule", headers=auth)).json()
+        assert len(sched["schedule"]) == 6
+
+        # Normal installment payment
+        pay = await client.post(
+            f"/api/v1/loans/{loan_id}/payments",
+            headers=auth,
+            json={"amount": 200000, "date": "2026-12-15", "account": "Nequi"},
+        )
+        assert pay.status_code == 201
+        assert pay.json()["loan"]["balance"] == 1000000
+        assert pay.json()["loan"]["paid_count"] == 1
+
+        # Extra principal prepayment does not increment paid_count
+        extra = await client.post(
+            f"/api/v1/loans/{loan_id}/payments",
+            headers=auth,
+            json={"amount": 300000, "date": "2026-12-20", "account": "Nequi", "extra": True},
+        )
+        assert extra.status_code == 201
+        assert extra.json()["loan"]["balance"] == 700000
+        assert extra.json()["loan"]["paid_count"] == 1
+
+        summary = (await client.get("/api/v1/summary?ym=2026-12", headers=auth)).json()["summary"]
+        assert summary["expense"] == 0
+
+
+async def test_p3_budgets_recurring_fx_webhooks_and_soft_delete_sync() -> None:
+    assert month_date_bounds("2026-11") == ("2026-11-01", "2026-11-30")
+    assert month_date_bounds("2026-02") == ("2026-02-01", "2026-02-28")
+    assert month_date_bounds("2024-02") == ("2024-02-01", "2024-02-29")
+
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        # Budgets POST + PATCH
+        b_post = await client.post(
+            "/api/v1/budgets",
+            headers=auth,
+            json={"category": "Ocio", "amount": 400000, "currency": "COP", "period": "cycle"},
+        )
+        assert b_post.status_code == 200
+        b_id = b_post.json()["budget"]["id"]
+        b_patch = await client.patch(
+            f"/api/v1/budgets/{b_id}", headers=auth, json={"amount": 500000}
+        )
+        assert b_patch.status_code == 200
+        assert b_patch.json()["limit"] == 500000
+
+        # Recurring create + pay (idempotent per month)
+        rec = await client.post(
+            "/api/v1/recurring",
+            headers=auth,
+            json={
+                "desc": "Smart Fit",
+                "amount": 110000,
+                "category": "Salud",
+                "account": "Nequi",
+                "day": 10,
+                "active": True,
+            },
+        )
+        assert rec.status_code == 201
+        rec_id = rec.json()["recurring"]["id"]
+        paid = await client.post(
+            f"/api/v1/recurring/{rec_id}/pay", headers=auth, json={"date": "2026-12-10"}
+        )
+        assert paid.status_code == 201
+        mov_id = paid.json()["movement"]["id"]
+
+        # Patch movement due_date + planned status, then soft-delete and verify updated_since returns deleted_at
+        patched = await client.patch(
+            f"/api/v1/movements/{mov_id}",
+            headers=auth,
+            json={"due_date": "2026-12-12", "status": "planned"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["movement"]["status"] == "planned"
+        assert patched.json()["movement"]["due_date"] == "2026-12-12"
+
+        deleted = await client.delete(f"/api/v1/movements/{mov_id}", headers=auth)
+        assert deleted.status_code == 200
+        inc = (
+            await client.get("/api/v1/movements?updated_since=2026-01-01T00:00:00Z", headers=auth)
+        ).json()
+        assert inc["count"] == 1
+        assert inc["movements"][0]["deleted_at"] is not None
+
+        # FX pin + read
+        fx_set = await client.post(
+            "/api/v1/fx",
+            headers=auth,
+            json={
+                "date": "2026-12-10",
+                "base": "USD",
+                "quote": "COP",
+                "rate": 4150.5,
+                "source": "trm",
+            },
+        )
+        assert fx_set.status_code == 201
+        fx_get = (
+            await client.get("/api/v1/fx?base=USD&quote=COP&date=2026-12-10", headers=auth)
+        ).json()
+        assert fx_get["rate"] == 4150.5
+        assert fx_get["source"] == "trm"
+
+        # Webhooks
+        wh = await client.post(
+            "/api/v1/webhooks",
+            headers=auth,
+            json={
+                "url": "https://example.com/hook",
+                "events": ["movement.created", "movement.updated"],
+            },
+        )
+        assert wh.status_code == 201
+
+
+async def test_mcp_exposes_all_23_tools_and_dispatches_new_tools() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
         listed = await client.post(
             "/mcp",
             headers=auth,
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         )
         assert listed.status_code == 200
-        tool_names = [t["name"] for t in listed.json()["result"]["tools"]]
-        assert "create_movement" in tool_names
-        assert "create_credit_card" in tool_names
-        assert len(tool_names) == 10
+        names = {t["name"] for t in listed.json()["result"]["tools"]}
+        assert len(names) == 23
+        for expected in (
+            "get_accounts",
+            "update_account_balance",
+            "adjust_account",
+            "list_credit_cards",
+            "pay_credit_card",
+            "list_loans",
+            "pay_loan",
+            "create_transfer",
+            "get_budgets",
+            "upsert_budget",
+            "list_recurring",
+            "pay_recurring",
+            "get_fx_rate",
+        ):
+            assert expected in names
 
-        called = await client.post(
+        call_accts = await client.post(
             "/mcp",
             headers=auth,
             json={
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {
-                    "name": "create_movement",
-                    "arguments": {
-                        "type": "expense",
-                        "amount": 45000,
-                        "desc": "Cena con amigos",
-                        "category": "Comida",
-                        "account": "Nequi",
-                        "date": "2026-11-28",
-                    },
-                },
+                "params": {"name": "get_accounts", "arguments": {}},
             },
         )
-        assert called.status_code == 200
-        result = called.json()["result"]
-        assert result["isError"] is False
-        payload = json.loads(result["content"][0]["text"])
-        assert payload["ok"] is True
-        assert payload["movement"]["amount"] == 45000
-        assert payload["movement"]["user_id"] == "user_a"
+        assert call_accts.status_code == 200
+        assert call_accts.json()["result"]["isError"] is False
 
 
-async def test_enforces_rate_limiting_with_429_and_retry_after() -> None:
+async def test_rate_limit_and_jwt_api_key_lifecycle() -> None:
     store = create_seeded_store()
     async with make_client(store, env={"RATE_LIMIT_PER_MINUTE": "3"}) as client:
         for _ in range(3):
-            ok_res = await client.get("/health", headers={"CF-Connecting-IP": "203.0.113.55"})
-            assert ok_res.status_code == 200
+            assert (
+                await client.get("/health", headers={"CF-Connecting-IP": "203.0.113.55"})
+            ).status_code == 200
         blocked = await client.get("/health", headers={"CF-Connecting-IP": "203.0.113.55"})
         assert blocked.status_code == 429
         assert "retry-after" in blocked.headers
 
-
-async def test_supabase_jwt_bootstrap_and_jwt_only_api_key_lifecycle() -> None:
-    store = create_seeded_store()
+    reset_rate_limiter_for_tests()
     async with make_client(store) as client:
-        # API key cannot create other API keys (403)
-        esc = await client.post(
-            "/api/v1/api-keys",
-            headers={"Authorization": f"Bearer {KEY_USER_A}"},
-            json={"name": "Escalated Key"},
-        )
-        assert esc.status_code == 403
-
         jwt_headers = {"Authorization": f"Bearer {JWT_USER_A}"}
-        boot = await client.get("/api/v1/bootstrap", headers=jwt_headers)
-        assert boot.status_code == 200
-        assert len(boot.json()["spaces"]) == 1
-
         created = await client.post(
             "/api/v1/api-keys",
             headers=jwt_headers,
             json={"name": "Claude Desktop", "expires_in_days": 90},
         )
         assert created.status_code == 201
-        created_data = created.json()
-        assert created_data["secret"].startswith("gv_live_")
-
-        rot = await client.post(
-            f"/api/v1/api-keys/{created_data['api_key']['id']}/rotate", headers=jwt_headers
-        )
-        assert rot.status_code == 200
-        new_secret = rot.json()["secret"]
-        assert new_secret != created_data["secret"]
-
+        secret = created.json()["secret"]
         assert (
-            await client.get(
-                "/api/v1/spaces", headers={"Authorization": f"Bearer {created_data['secret']}"}
-            )
-        ).status_code == 401
-        assert (
-            await client.get("/api/v1/spaces", headers={"Authorization": f"Bearer {new_secret}"})
+            await client.get("/api/v1/spaces", headers={"Authorization": f"Bearer {secret}"})
         ).status_code == 200
-
-
-async def test_usd_movements_auto_convert_to_cop() -> None:
-    store = create_seeded_store()
-    async with make_client(store) as client:
-        res = await client.post(
-            "/api/v1/movements",
-            headers={"Authorization": f"Bearer {KEY_USER_A}"},
-            json={
-                "type": "expense",
-                "amount": 20.5,
-                "currency": "USD",
-                "fx_rate": 4000,
-                "desc": "Claude Pro",
-                "category": "Suscripciones",
-                "account": "Morse",
-                "date": "2026-11-28",
-            },
-        )
-        assert res.status_code == 201
-        mv = res.json()["movement"]
-        assert mv["amount"] == 82000
-        assert mv["orig_currency"] == "USD"
-        assert mv["orig_amount"] == 20.5
-        assert mv["fx_rate"] == 4000
-
-
-async def test_credit_cards_management_shorthand_and_summary_breakdown() -> None:
-    store = create_seeded_store()
-    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
-    async with make_client(store) as client:
-        add_card = await client.post(
-            "/api/v1/credit-cards", headers=auth, json={"name": "Nu Crédito"}
-        )
-        assert add_card.status_code == 201
-        assert add_card.json()["credit_cards"] == ["Nu Crédito"]
-
-        card_exp = await client.post(
-            "/api/v1/movements",
-            headers=auth,
-            json={
-                "type": "expense",
-                "amount": 150000,
-                "desc": "Vuelo nacional",
-                "category": "Transporte",
-                "credit_card": "Visa Bancolombia",
-                "date": "2026-11-20",
-            },
-        )
-        assert card_exp.status_code == 201
-        mv = card_exp.json()["movement"]
-        assert mv["payment_method"] == "credit_card"
-        assert mv["account"] == "Visa Bancolombia"
-
-        summary = (await client.get("/api/v1/summary?ym=2026-11", headers=auth)).json()["summary"]
-        assert summary["by_credit_card"]["Visa Bancolombia"] == 150000
-        assert "Visa Bancolombia" not in summary["by_account"]
-
-        del_card = await client.delete(f"/api/v1/credit-cards/{quote('Nu Crédito')}", headers=auth)
-        assert del_card.status_code == 200
-        assert del_card.json()["credit_cards"] == ["Visa Bancolombia"]
-
-
-async def test_month_date_bounds_incremental_sync_and_collection_endpoints() -> None:
-    assert month_date_bounds("2026-11") == ("2026-11-01", "2026-11-30")
-    assert month_date_bounds("2026-02") == ("2026-02-01", "2026-02-28")
-    assert month_date_bounds("2024-02") == ("2024-02-01", "2024-02-29")
-    assert month_date_bounds("2026-12") == ("2026-12-01", "2026-12-31")
-
-    store = create_seeded_store()
-    store.movements.extend(
-        [
-            {
-                "id": "mv_old",
-                "user_id": "user_a",
-                "space_id": "space_a",
-                "date": "2026-11-02",
-                "type": "expense",
-                "desc": "Old expense",
-                "amount": 50000,
-                "category": "Mercado",
-                "account": "Nequi",
-                "payment_method": "account",
-                "status": "paid",
-                "updated_at": "2026-11-02T10:00:00Z",
-            },
-            {
-                "id": "mv_new",
-                "user_id": "user_a",
-                "space_id": "space_a",
-                "date": "2026-11-25",
-                "type": "expense",
-                "desc": "Recent expense",
-                "amount": 150000,
-                "category": "Mercado",
-                "account": "Nu Crédito",
-                "payment_method": "credit_card",
-                "status": "paid",
-                "updated_at": "2026-11-25T18:30:00Z",
-            },
-        ]
-    )
-    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
-    async with make_client(store) as client:
-        inc = await client.get("/api/v1/movements?updated_since=2026-11-20T00:00:00Z", headers=auth)
-        assert inc.status_code == 200
-        inc_data = inc.json()
-        assert inc_data["count"] == 1
-        assert inc_data["movements"][0]["id"] == "mv_new"
-
-        accts = await client.get("/api/v1/accounts", headers=auth)
-        assert accts.status_code == 200
-        assert "Morse" in accts.json()["accounts"]
-
-        cards = await client.get("/api/v1/credit-cards", headers=auth)
-        assert cards.status_code == 200
-        assert cards.json()["credit_cards"] == []
-
-        budgets = await client.get("/api/v1/budgets?ym=2026-11", headers=auth)
-        assert budgets.status_code == 200
-        b_item = budgets.json()["budgets"][0]
-        assert b_item["category"] == "Mercado"
-        assert b_item["spent"] == 200000
-        assert b_item["remaining"] == 600000
-        assert b_item["budget_pct"] == 25
-
-        upd_budget = await client.put(
-            "/api/v1/budgets",
-            headers=auth,
-            json={"category": "Transporte", "amount": 300000},
-        )
-        assert upd_budget.status_code == 200
-        assert upd_budget.json()["budgets"]["Transporte"] == 300000

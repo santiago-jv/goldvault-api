@@ -15,10 +15,21 @@ ISO_DATETIME_RE = re.compile(
 YEAR_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
 
-MovementType = Literal["expense", "income", "saving"]
-MovementStatus = Literal["paid", "pending", "cancelled"]
+MovementType = Literal[
+    "expense",
+    "income",
+    "saving",
+    "adjustment",
+    "transfer",
+    "card_payment",
+    "loan_payment",
+]
+MovementStatus = Literal["paid", "pending", "planned", "cancelled"]
 PaymentMethod = Literal["account", "credit_card"]
+AccountType = Literal["bank", "savings", "wallet"]
 CurrencyCode = Literal["COP", "USD"]
+BudgetPeriod = Literal["cycle", "month"]
+WebhookEvent = Literal["movement.created", "movement.updated", "movement.deleted"]
 
 
 class StrictModel(BaseModel):
@@ -49,9 +60,15 @@ def format_validation_errors(exc: ValidationError) -> dict[str, list[str]]:
     return errors
 
 
+class InstallmentsInput(StrictModel):
+    count: int = Field(ge=2, le=60)
+    first_due_ym: str = Field(pattern=YEAR_MONTH_RE.pattern)
+
+
 class CreateMovementInput(StrictModel):
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     type: MovementType
     amount: float = Field(gt=0, le=100_000_000_000)
     currency: CurrencyCode = "COP"
@@ -61,6 +78,9 @@ class CreateMovementInput(StrictModel):
     payment_method: PaymentMethod = "account"
     credit_card: str | None = Field(default=None, max_length=160)
     source: str | None = Field(default=None, max_length=160)
+    external_ref: str | None = Field(default=None, max_length=160)
+    idempotency_key: str | None = Field(default=None, max_length=160)
+    installments: InstallmentsInput | None = None
     goal_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     status: MovementStatus = "paid"
     orig_currency: str | None = Field(default=None, pattern=CURRENCY_CODE_RE.pattern)
@@ -68,8 +88,13 @@ class CreateMovementInput(StrictModel):
     fx_rate: float | None = Field(default=None, gt=0, le=1_000_000)
 
 
+class BatchMovementsInput(StrictModel):
+    items: list[CreateMovementInput] = Field(min_length=1, max_length=100)
+
+
 class UpdateMovementInput(StrictModel):
     date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     type: MovementType | None = None
     amount: int | None = Field(default=None, gt=0, le=100_000_000_000)
     desc: str | None = Field(default=None, max_length=160)
@@ -77,6 +102,7 @@ class UpdateMovementInput(StrictModel):
     account: str | None = Field(default=None, max_length=80)
     payment_method: PaymentMethod | None = None
     source: str | None = Field(default=None, max_length=80)
+    external_ref: str | None = Field(default=None, max_length=160)
     goal_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     status: MovementStatus | None = None
 
@@ -95,6 +121,7 @@ class ListMovementsQuery(StrictModel):
     payment_method: PaymentMethod | None = None
     category: str | None = Field(default=None, max_length=80)
     account: str | None = Field(default=None, max_length=80)
+    external_ref: str | None = Field(default=None, max_length=160)
     updated_since: str | None = Field(default=None, pattern=ISO_DATETIME_RE.pattern)
     q: str | None = Field(default=None, max_length=100)
     limit: int = Field(default=50, ge=1, le=200)
@@ -136,6 +163,7 @@ class UpsertSpaceInput(StrictModel):
 class UpsertMovementInput(StrictModel):
     space_id: str = Field(pattern=SAFE_ID_RE.pattern)
     date: str = Field(pattern=ISO_DATE_RE.pattern)
+    due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     type: MovementType
     amount: int = Field(ge=0, le=100_000_000_000)
     desc: str | None = Field(default=None, max_length=160)
@@ -143,6 +171,7 @@ class UpsertMovementInput(StrictModel):
     account: str | None = Field(default=None, max_length=80)
     payment_method: PaymentMethod = "account"
     source: str | None = Field(default=None, max_length=80)
+    external_ref: str | None = Field(default=None, max_length=160)
     goal_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     status: MovementStatus = "paid"
     orig_currency: str | None = Field(default=None, pattern=CURRENCY_CODE_RE.pattern)
@@ -172,12 +201,141 @@ class CreateApiKeyInput(StrictModel):
     )
 
 
+# ── P1: Accounts & Balances ──────────────────────────────────────────────────
+
+
+class UpdateAccountInput(StrictModel):
+    balance: float = Field(ge=-100_000_000_000, le=100_000_000_000)
+    balance_as_of: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    currency: str | None = Field(default=None, pattern=CURRENCY_CODE_RE.pattern)
+    type: AccountType | None = None
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+
+
+class AccountAdjustmentInput(StrictModel):
+    amount: float = Field(ge=-100_000_000_000, le=100_000_000_000)
+    date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    reason: str = Field(min_length=1, max_length=160)
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+
+    @model_validator(mode="after")
+    def require_nonzero(self) -> AccountAdjustmentInput:
+        if self.amount == 0:
+            raise ValueError("Adjustment amount must be non-zero")
+        return self
+
+
+# ── P1: Credit Cards ─────────────────────────────────────────────────────────
+
+
 class CreateCreditCardInput(StrictModel):
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     name: str = Field(min_length=1, max_length=80)
+    limit: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    cut_day: int | None = Field(default=None, ge=1, le=31)
+    due_day: int | None = Field(default=None, ge=1, le=31)
+    currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
+
+
+class UpdateCreditCardInput(StrictModel):
+    limit: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    statement_balance: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    current_balance: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    minimum_payment: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    cut_day: int | None = Field(default=None, ge=1, le=31)
+    due_day: int | None = Field(default=None, ge=1, le=31)
+    currency: str | None = Field(default=None, pattern=CURRENCY_CODE_RE.pattern)
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+
+    @model_validator(mode="after")
+    def require_any_field(self) -> UpdateCreditCardInput:
+        if not self.model_fields_set - {"space_id"}:
+            raise ValueError("At least one credit card field is required")
+        return self
+
+
+class PayCreditCardInput(StrictModel):
+    amount: float = Field(gt=0, le=100_000_000_000)
+    date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    account: str = Field(min_length=1, max_length=80)
+    currency: CurrencyCode = "COP"
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+
+
+# ── P2: Loans & Transfers ────────────────────────────────────────────────────
+
+
+class CreateLoanInput(StrictModel):
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+    name: str = Field(min_length=1, max_length=120)
+    principal: float = Field(gt=0, le=100_000_000_000)
+    currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
+    annual_rate: float | None = Field(default=None, ge=0, le=200)
+    term_months: int = Field(ge=1, le=480)
+    cuota: float = Field(gt=0, le=100_000_000_000)
+    first_due_date: str = Field(pattern=ISO_DATE_RE.pattern)
+    payment_day: int = Field(ge=1, le=31)
+    account: str = Field(min_length=1, max_length=80)
+    notes: str | None = Field(default=None, max_length=300)
+
+
+class PayLoanInput(StrictModel):
+    amount: float = Field(gt=0, le=100_000_000_000)
+    date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    account: str = Field(min_length=1, max_length=80)
+    extra: bool = False
+
+
+class CreateTransferInput(StrictModel):
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+    from_account: str = Field(min_length=1, max_length=80)
+    to_account: str = Field(min_length=1, max_length=80)
+    amount: float = Field(gt=0, le=100_000_000_000)
+    currency: CurrencyCode = "COP"
+    date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    note: str | None = Field(default=None, max_length=160)
+
+
+# ── P3: Budgets, Recurring, FX & Webhooks ────────────────────────────────────
 
 
 class UpsertBudgetInput(StrictModel):
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     category: str = Field(min_length=1, max_length=80)
     amount: int = Field(ge=0, le=100_000_000_000)
+    currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
+    period: BudgetPeriod = "month"
+
+
+class PatchBudgetInput(StrictModel):
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+    amount: int = Field(ge=0, le=100_000_000_000)
+
+
+class CreateRecurringInput(StrictModel):
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+    desc: str = Field(min_length=1, max_length=160)
+    amount: float = Field(gt=0, le=100_000_000_000)
+    category: str = Field(min_length=1, max_length=80)
+    account: str | None = Field(default=None, max_length=80)
+    credit_card: str | None = Field(default=None, max_length=80)
+    day: int = Field(ge=1, le=31)
+    active: bool = True
+
+
+class PayRecurringInput(StrictModel):
+    date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    amount: float | None = Field(default=None, gt=0, le=100_000_000_000)
+
+
+class CreateFxRateInput(StrictModel):
+    date: str = Field(pattern=ISO_DATE_RE.pattern)
+    base: str = Field(default="USD", pattern=CURRENCY_CODE_RE.pattern)
+    quote: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
+    rate: float = Field(gt=0, le=1_000_000)
+    source: str = Field(default="manual", min_length=1, max_length=60)
+
+
+class CreateWebhookInput(StrictModel):
+    url: str = Field(min_length=8, max_length=500, pattern=r"^https://.+")
+    events: list[WebhookEvent] = Field(min_length=1, max_length=10)

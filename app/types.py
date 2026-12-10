@@ -3,9 +3,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, TypedDict
 
-MovementType = Literal["expense", "income", "saving"]
-MovementStatus = Literal["paid", "pending", "cancelled"]
+MovementType = Literal[
+    "expense",
+    "income",
+    "saving",
+    "adjustment",
+    "transfer",
+    "card_payment",
+    "loan_payment",
+]
+MovementStatus = Literal["paid", "pending", "planned", "cancelled"]
 PaymentMethod = Literal["account", "credit_card"]
+AccountType = Literal["bank", "savings", "wallet"]
 ApiScope = Literal["read", "write"]
 
 
@@ -65,6 +74,7 @@ class MovementRecord(TypedDict, total=False):
     user_id: str
     space_id: str
     date: str
+    due_date: str | None
     type: MovementType
     desc: str | None
     amount: int
@@ -74,12 +84,16 @@ class MovementRecord(TypedDict, total=False):
     status: MovementStatus
     goal_id: str | None
     source: str | None
+    external_ref: str | None
+    idempotency_key: str | None
+    installments: dict[str, Any] | None
     orig_currency: str | None
     orig_amount: float | None
     fx_rate: float | None
     auto_bank: str | None
     auto_raw: str | None
     auto_reviewed: bool
+    deleted_at: str | None
     created_at: str
     updated_at: str
 
@@ -92,6 +106,90 @@ class GoalRecord(TypedDict, total=False):
     target: int
     achieved_at: str | None
     updated_at: str
+
+
+class AccountRecord(TypedDict, total=False):
+    id: str
+    user_id: str
+    space_id: str
+    name: str
+    type: AccountType
+    currency: str
+    balance: float
+    balance_as_of: str | None
+    created_at: str
+    updated_at: str
+
+
+class CreditCardRecord(TypedDict, total=False):
+    id: str
+    user_id: str
+    space_id: str
+    name: str
+    credit_limit: float
+    statement_balance: float
+    current_balance: float
+    cut_day: int | None
+    due_day: int | None
+    minimum_payment: float
+    currency: str
+    created_at: str
+    updated_at: str
+
+
+class LoanRecord(TypedDict, total=False):
+    id: str
+    user_id: str
+    space_id: str
+    name: str
+    principal: float
+    balance: float
+    currency: str
+    annual_rate: float | None
+    term_months: int
+    cuota: float
+    first_due_date: str
+    payment_day: int
+    account: str
+    paid_count: int
+    notes: str | None
+    created_at: str
+    updated_at: str
+
+
+class RecurringRecord(TypedDict, total=False):
+    id: str
+    user_id: str
+    space_id: str
+    desc: str
+    amount: float
+    category: str
+    account: str | None
+    credit_card: str | None
+    day: int
+    active: bool
+    last_paid_date: str | None
+    created_at: str
+    updated_at: str
+
+
+class FxRateRecord(TypedDict, total=False):
+    user_id: str
+    rate_date: str
+    base: str
+    quote: str
+    rate: float
+    source: str
+    updated_at: str
+
+
+class WebhookRecord(TypedDict, total=False):
+    id: str
+    user_id: str
+    url: str
+    events: list[str]
+    active: bool
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -127,9 +225,18 @@ class GoldVaultStore(Protocol):
         ym: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
+        external_ref: str | None = None,
         updated_since: str | None = None,
+        include_deleted: bool = False,
         limit: int = 200,
     ) -> list[MovementRecord]: ...
+    async def find_movement_by_idempotency(
+        self,
+        user_id: str,
+        *,
+        idempotency_key: str | None = None,
+        external_ref: str | None = None,
+    ) -> MovementRecord | None: ...
     async def create_movement(self, movement: MovementRecord) -> MovementRecord: ...
     async def upsert_movement(self, movement: MovementRecord) -> MovementRecord: ...
     async def update_movement(
@@ -140,3 +247,32 @@ class GoldVaultStore(Protocol):
     async def create_goal(self, goal: GoalRecord) -> GoalRecord: ...
     async def upsert_goal(self, goal: GoalRecord) -> GoalRecord: ...
     async def delete_goal(self, user_id: str, goal_id: str) -> bool: ...
+    # Accounts (P1)
+    async def list_accounts(
+        self, user_id: str, space_id: str | None = None
+    ) -> list[AccountRecord]: ...
+    async def upsert_account(self, account: AccountRecord) -> AccountRecord: ...
+    # Credit Cards (P1)
+    async def list_credit_cards(
+        self, user_id: str, space_id: str | None = None
+    ) -> list[CreditCardRecord]: ...
+    async def upsert_credit_card(self, card: CreditCardRecord) -> CreditCardRecord: ...
+    async def delete_credit_card_record(self, user_id: str, card_id_or_name: str) -> bool: ...
+    # Loans (P2)
+    async def list_loans(self, user_id: str, space_id: str | None = None) -> list[LoanRecord]: ...
+    async def get_loan(self, user_id: str, loan_id: str) -> LoanRecord | None: ...
+    async def upsert_loan(self, loan: LoanRecord) -> LoanRecord: ...
+    # Recurring (P3)
+    async def list_recurring(
+        self, user_id: str, space_id: str | None = None
+    ) -> list[RecurringRecord]: ...
+    async def get_recurring(self, user_id: str, rec_id: str) -> RecurringRecord | None: ...
+    async def upsert_recurring(self, item: RecurringRecord) -> RecurringRecord: ...
+    # FX Rates (P3)
+    async def get_fx_rate(
+        self, user_id: str, rate_date: str, base: str, quote: str
+    ) -> FxRateRecord | None: ...
+    async def upsert_fx_rate(self, fx: FxRateRecord) -> FxRateRecord: ...
+    # Webhooks (P3)
+    async def list_webhooks(self, user_id: str) -> list[WebhookRecord]: ...
+    async def insert_webhook(self, webhook: WebhookRecord) -> WebhookRecord: ...

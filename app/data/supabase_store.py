@@ -9,12 +9,18 @@ import httpx
 
 from app.security.guardrails import constant_time_equal
 from app.types import (
+    AccountRecord,
     ApiKeyRecord,
+    CreditCardRecord,
+    FxRateRecord,
     GoalRecord,
+    LoanRecord,
     MovementRecord,
     ProfileRecord,
     PublicApiKeyRecord,
+    RecurringRecord,
     SpaceRecord,
+    WebhookRecord,
 )
 
 
@@ -28,6 +34,19 @@ def month_date_bounds(ym: str) -> tuple[str, str]:
     year, month = int(year_str), int(month_str)
     last_day = calendar.monthrange(year, month)[1]
     return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last_day:02d}"
+
+
+_EXTENDED_MOVEMENT_COLS = (
+    "id,user_id,space_id,date,due_date,type,desc,amount,category,account,payment_method,"
+    "status,goal_id,source,external_ref,idempotency_key,installments,"
+    "orig_currency,orig_amount,fx_rate,auto_bank,auto_raw,auto_reviewed,deleted_at,created_at,updated_at"
+)
+_LEGACY_MOVEMENT_COLS = (
+    "id,user_id,space_id,date,type,desc,amount,category,account,payment_method,"
+    "status,goal_id,source,orig_currency,orig_amount,fx_rate,auto_bank,auto_raw,"
+    "auto_reviewed,created_at,updated_at"
+)
+_NEW_MOVEMENT_KEYS = {"due_date", "external_ref", "idempotency_key", "installments", "deleted_at"}
 
 
 class SupabaseStore:
@@ -225,22 +244,15 @@ class SupabaseStore:
         ym: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
+        external_ref: str | None = None,
         updated_since: str | None = None,
+        include_deleted: bool = False,
         limit: int = 500,
     ) -> list[MovementRecord]:
-        def build_qs(include_payment_method: bool) -> str:
-            select_cols = (
-                "id,user_id,space_id,date,type,desc,amount,category,account,payment_method,"
-                "status,goal_id,source,orig_currency,orig_amount,fx_rate,auto_bank,auto_raw,"
-                "auto_reviewed,created_at,updated_at"
-                if include_payment_method
-                else "id,user_id,space_id,date,type,desc,amount,category,account,"
-                "status,goal_id,source,orig_currency,orig_amount,fx_rate,auto_bank,auto_raw,"
-                "auto_reviewed,created_at,updated_at"
-            )
+        def build_qs(extended: bool) -> str:
             params: list[tuple[str, str]] = [
                 ("user_id", f"eq.{user_id}"),
-                ("select", select_cols),
+                ("select", _EXTENDED_MOVEMENT_COLS if extended else _LEGACY_MOVEMENT_COLS),
                 ("order", "date.desc,created_at.desc"),
             ]
             if space_id:
@@ -253,8 +265,12 @@ class SupabaseStore:
                 params.append(("type", f"eq.{movement_type}"))
             if status:
                 params.append(("status", f"eq.{status}"))
+            if extended and external_ref:
+                params.append(("external_ref", f"eq.{external_ref}"))
             if updated_since:
                 params.append(("updated_at", f"gte.{updated_since}"))
+            if extended and not include_deleted:
+                params.append(("deleted_at", "is.null"))
             params.append(("limit", str(limit)))
             return urlencode(params)
 
@@ -262,12 +278,44 @@ class SupabaseStore:
             rows: list[MovementRecord] = await self._request("GET", f"movements?{build_qs(True)}")
             return rows
         except RuntimeError as exc:
-            if "payment_method" in str(exc):
+            msg = str(exc)
+            if any(k in msg for k in _NEW_MOVEMENT_KEYS):
                 legacy: list[MovementRecord] = await self._request(
                     "GET", f"movements?{build_qs(False)}"
                 )
                 return [{**m, "payment_method": m.get("payment_method", "account")} for m in legacy]
             raise
+
+    async def find_movement_by_idempotency(
+        self,
+        user_id: str,
+        *,
+        idempotency_key: str | None = None,
+        external_ref: str | None = None,
+    ) -> MovementRecord | None:
+        uid = quote(user_id, safe="")
+        try:
+            if idempotency_key:
+                rows: list[MovementRecord] = await self._request(
+                    "GET",
+                    f"movements?user_id=eq.{uid}&idempotency_key=eq.{quote(idempotency_key, safe='')}"
+                    f"&select={_EXTENDED_MOVEMENT_COLS}&limit=1",
+                )
+                if rows:
+                    return rows[0]
+            if external_ref:
+                rows = await self._request(
+                    "GET",
+                    f"movements?user_id=eq.{uid}&external_ref=eq.{quote(external_ref, safe='')}"
+                    f"&select={_EXTENDED_MOVEMENT_COLS}&limit=1",
+                )
+                if rows:
+                    return rows[0]
+        except RuntimeError as exc:
+            if any(k in str(exc) for k in ("idempotency_key", "external_ref")):
+                return None
+            raise
+        return None
 
     async def create_movement(self, movement: MovementRecord) -> MovementRecord:
         try:
@@ -278,8 +326,12 @@ class SupabaseStore:
                 json_body=movement,
             )
         except RuntimeError as exc:
-            if "payment_method" in str(exc):
-                legacy_body = {k: v for k, v in movement.items() if k != "payment_method"}
+            if any(k in str(exc) for k in (*_NEW_MOVEMENT_KEYS, "payment_method")):
+                legacy_body = {
+                    k: v
+                    for k, v in movement.items()
+                    if k not in _NEW_MOVEMENT_KEYS and k != "payment_method"
+                }
                 rows = await self._request(
                     "POST",
                     "movements",
@@ -303,8 +355,12 @@ class SupabaseStore:
             )
             return rows[0] if rows else movement
         except RuntimeError as exc:
-            if "payment_method" in str(exc):
-                legacy_payload = {k: v for k, v in payload.items() if k != "payment_method"}
+            if any(k in str(exc) for k in (*_NEW_MOVEMENT_KEYS, "payment_method")):
+                legacy_payload = {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in _NEW_MOVEMENT_KEYS and k != "payment_method"
+                }
                 rows = await self._request(
                     "POST",
                     "movements?on_conflict=user_id,id",
@@ -326,12 +382,24 @@ class SupabaseStore:
         return rows[0] if rows else None
 
     async def delete_movement(self, user_id: str, movement_id: str) -> bool:
-        rows: list[dict[str, str]] = await self._request(
-            "DELETE",
-            f"movements?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(movement_id, safe='')}&select=id",
-            extra_headers={"Prefer": "return=representation"},
-        )
-        return len(rows) > 0
+        now = _now_iso()
+        try:
+            rows: list[dict[str, str]] = await self._request(
+                "PATCH",
+                f"movements?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(movement_id, safe='')}&deleted_at=is.null&select=id",
+                extra_headers={"Prefer": "return=representation"},
+                json_body={"deleted_at": now, "updated_at": now},
+            )
+            return len(rows) > 0
+        except RuntimeError as exc:
+            if "deleted_at" in str(exc):
+                rows = await self._request(
+                    "DELETE",
+                    f"movements?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(movement_id, safe='')}&select=id",
+                    extra_headers={"Prefer": "return=representation"},
+                )
+                return len(rows) > 0
+            raise
 
     async def list_goals(self, user_id: str, space_id: str | None = None) -> list[GoalRecord]:
         params = [
@@ -371,3 +439,167 @@ class SupabaseStore:
             extra_headers={"Prefer": "return=representation"},
         )
         return len(rows) > 0
+
+    # ── P1: Accounts ─────────────────────────────────────────────────────────
+
+    async def list_accounts(self, user_id: str, space_id: str | None = None) -> list[AccountRecord]:
+        params = [("user_id", f"eq.{user_id}"), ("order", "created_at.asc")]
+        if space_id:
+            params.append(("space_id", f"eq.{space_id}"))
+        try:
+            rows: list[AccountRecord] = await self._request("GET", f"accounts?{urlencode(params)}")
+            return rows
+        except RuntimeError as exc:
+            if "404" in str(exc) or "accounts" in str(exc):
+                return []
+            raise
+
+    async def upsert_account(self, account: AccountRecord) -> AccountRecord:
+        rows: list[AccountRecord] = await self._request(
+            "POST",
+            "accounts?on_conflict=user_id,id",
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            json_body={**account, "updated_at": _now_iso()},
+        )
+        return rows[0] if rows else account
+
+    # ── P1: Credit Cards ─────────────────────────────────────────────────────
+
+    async def list_credit_cards(
+        self, user_id: str, space_id: str | None = None
+    ) -> list[CreditCardRecord]:
+        params = [("user_id", f"eq.{user_id}"), ("order", "created_at.asc")]
+        if space_id:
+            params.append(("space_id", f"eq.{space_id}"))
+        try:
+            rows: list[CreditCardRecord] = await self._request(
+                "GET", f"credit_cards?{urlencode(params)}"
+            )
+            return rows
+        except RuntimeError as exc:
+            if "404" in str(exc) or "credit_cards" in str(exc):
+                return []
+            raise
+
+    async def upsert_credit_card(self, card: CreditCardRecord) -> CreditCardRecord:
+        rows: list[CreditCardRecord] = await self._request(
+            "POST",
+            "credit_cards?on_conflict=user_id,id",
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            json_body={**card, "updated_at": _now_iso()},
+        )
+        return rows[0] if rows else card
+
+    async def delete_credit_card_record(self, user_id: str, card_id_or_name: str) -> bool:
+        try:
+            rows: list[dict[str, str]] = await self._request(
+                "DELETE",
+                f"credit_cards?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(card_id_or_name, safe='')}&select=id",
+                extra_headers={"Prefer": "return=representation"},
+            )
+            return len(rows) > 0
+        except RuntimeError:
+            return False
+
+    # ── P2: Loans ────────────────────────────────────────────────────────────
+
+    async def list_loans(self, user_id: str, space_id: str | None = None) -> list[LoanRecord]:
+        params = [("user_id", f"eq.{user_id}"), ("order", "created_at.asc")]
+        if space_id:
+            params.append(("space_id", f"eq.{space_id}"))
+        rows: list[LoanRecord] = await self._request("GET", f"loans?{urlencode(params)}")
+        return rows
+
+    async def get_loan(self, user_id: str, loan_id: str) -> LoanRecord | None:
+        rows: list[LoanRecord] = await self._request(
+            "GET",
+            f"loans?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(loan_id, safe='')}&limit=1",
+        )
+        return rows[0] if rows else None
+
+    async def upsert_loan(self, loan: LoanRecord) -> LoanRecord:
+        rows: list[LoanRecord] = await self._request(
+            "POST",
+            "loans?on_conflict=user_id,id",
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            json_body={**loan, "updated_at": _now_iso()},
+        )
+        return rows[0] if rows else loan
+
+    # ── P3: Recurring ────────────────────────────────────────────────────────
+
+    async def list_recurring(
+        self, user_id: str, space_id: str | None = None
+    ) -> list[RecurringRecord]:
+        params = [("user_id", f"eq.{user_id}"), ("order", "day.asc")]
+        if space_id:
+            params.append(("space_id", f"eq.{space_id}"))
+        rows: list[RecurringRecord] = await self._request(
+            "GET", f"recurring_items?{urlencode(params)}"
+        )
+        return rows
+
+    async def get_recurring(self, user_id: str, rec_id: str) -> RecurringRecord | None:
+        rows: list[RecurringRecord] = await self._request(
+            "GET",
+            f"recurring_items?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(rec_id, safe='')}&limit=1",
+        )
+        return rows[0] if rows else None
+
+    async def upsert_recurring(self, item: RecurringRecord) -> RecurringRecord:
+        rows: list[RecurringRecord] = await self._request(
+            "POST",
+            "recurring_items?on_conflict=user_id,id",
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            json_body={**item, "updated_at": _now_iso()},
+        )
+        return rows[0] if rows else item
+
+    # ── P3: FX Rates ─────────────────────────────────────────────────────────
+
+    async def get_fx_rate(
+        self, user_id: str, rate_date: str, base: str, quote_ccy: str
+    ) -> FxRateRecord | None:
+        params = urlencode(
+            [
+                ("user_id", f"eq.{user_id}"),
+                ("rate_date", f"eq.{rate_date}"),
+                ("base", f"eq.{base}"),
+                ("quote", f"eq.{quote_ccy}"),
+                ("limit", "1"),
+            ]
+        )
+        try:
+            rows: list[FxRateRecord] = await self._request("GET", f"fx_rates?{params}")
+            return rows[0] if rows else None
+        except RuntimeError:
+            return None
+
+    async def upsert_fx_rate(self, fx: FxRateRecord) -> FxRateRecord:
+        rows: list[FxRateRecord] = await self._request(
+            "POST",
+            "fx_rates?on_conflict=user_id,rate_date,base,quote",
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            json_body={**fx, "updated_at": _now_iso()},
+        )
+        return rows[0] if rows else fx
+
+    # ── P3: Webhooks ─────────────────────────────────────────────────────────
+
+    async def list_webhooks(self, user_id: str) -> list[WebhookRecord]:
+        try:
+            rows: list[WebhookRecord] = await self._request(
+                "GET", f"webhooks?user_id=eq.{quote(user_id, safe='')}&order=created_at.desc"
+            )
+            return rows
+        except RuntimeError:
+            return []
+
+    async def insert_webhook(self, webhook: WebhookRecord) -> WebhookRecord:
+        rows: list[WebhookRecord] = await self._request(
+            "POST",
+            "webhooks",
+            extra_headers={"Prefer": "return=representation"},
+            json_body=webhook,
+        )
+        return rows[0] if rows else webhook

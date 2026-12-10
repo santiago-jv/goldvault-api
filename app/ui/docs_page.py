@@ -127,6 +127,13 @@ X-API-Key: gv_live_TU_API_KEY</pre>
           <tr><td><code>list_goals</code></td><td>Lista tus metas de ahorro con progreso acumulado y porcentaje.</td></tr>
           <tr><td><code>create_goal</code></td><td>Crea una nueva meta de ahorro.</td></tr>
           <tr><td><code>delete_goal</code></td><td>Elimina una meta propia por ID.</td></tr>
+          <tr><td><code>get_accounts</code> / <code>update_account_balance</code> / <code>adjust_account</code></td><td>Consulta saldos reales de cuentas, actualiza balanza o registra ajustes sin inflar gastos.</td></tr>
+          <tr><td><code>list_credit_cards</code> / <code>pay_credit_card</code></td><td>Consulta cupo, corte, vencimiento y saldo de tarjetas, o registra abonos que bajan deuda.</td></tr>
+          <tr><td><code>list_loans</code> / <code>pay_loan</code></td><td>Consulta préstamos, próximas cuotas y registra pagos o abonos extra a capital.</td></tr>
+          <tr><td><code>create_transfer</code></td><td>Mueve saldo entre cuentas propias sin contar como ingreso ni gasto.</td></tr>
+          <tr><td><code>get_budgets</code> / <code>upsert_budget</code></td><td>Consulta y edita topes de presupuesto por categoría.</td></tr>
+          <tr><td><code>list_recurring</code> / <code>pay_recurring</code></td><td>Gestiona pagos fijos mensuales y genera el movimiento del ciclo.</td></tr>
+          <tr><td><code>get_fx_rate</code></td><td>Consulta la TRM fijada para la fecha o la tasa en vivo.</td></tr>
         </tbody>
       </table>
     </section>
@@ -146,6 +153,14 @@ X-API-Key: gv_live_TU_API_KEY</pre>
         <div class="endpoint"><span class="method">DELETE</span><code>/movements/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Eliminar movimiento</p></div>
         <div class="endpoint"><span class="method">POST</span><code>/credit-cards</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Crear tarjeta de crédito</p></div>
         <div class="endpoint"><span class="method">DELETE</span><code>/credit-cards/:name</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Eliminar tarjeta de crédito</p></div>
+        <div class="endpoint"><span class="method">POST</span><code>/movements/batch</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Carga masiva con idempotencia</p></div>
+        <div class="endpoint"><span class="method">PATCH</span><code>/accounts/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Actualizar saldo real de cuenta</p></div>
+        <div class="endpoint"><span class="method">POST</span><code>/accounts/:id/adjustments</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Ajuste de saldo (no gasto)</p></div>
+        <div class="endpoint"><span class="method">POST</span><code>/credit-cards/:id/payments</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Pagar tarjeta (baja deuda)</p></div>
+        <div class="endpoint"><span class="method">GET/POST</span><code>/loans</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Préstamos, tabla y abonos</p></div>
+        <div class="endpoint"><span class="method">POST</span><code>/transfers</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Transferencia entre cuentas propias</p></div>
+        <div class="endpoint"><span class="method">GET/POST</span><code>/recurring</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Gastos fijos y cobro mensual</p></div>
+        <div class="endpoint"><span class="method">GET/POST</span><code>/fx</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">TRM diaria y webhooks</p></div>
         <div class="endpoint"><span class="method">GET</span><code>/goals</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Metas con progreso</p></div>
         <div class="endpoint"><span class="method">POST</span><code>/goals</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Crear meta de ahorro</p></div>
       </div>

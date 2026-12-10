@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import unicodedata
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import unquote
@@ -11,6 +10,19 @@ from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import Response
 from pydantic import ValidationError
 
+from app.api.finance_helpers import (
+    add_months_ym,
+    build_loan_schedule,
+    dispatch_webhooks,
+    enrich_loan,
+    format_account,
+    format_credit_card,
+    format_recurring,
+    merge_space_accounts,
+    merge_space_credit_cards,
+    normalize_text,
+    slugify_id,
+)
 from app.security.guardrails import (
     API_KEY_PATTERN,
     JWT_PATTERN,
@@ -22,14 +34,39 @@ from app.security.guardrails import (
     read_bounded_json_body,
     sha256_hex,
 )
-from app.types import AuthContext, GoalRecord, GoldVaultStore, MovementRecord, SpaceRecord
+from app.types import (
+    AccountRecord,
+    AuthContext,
+    CreditCardRecord,
+    FxRateRecord,
+    GoalRecord,
+    GoldVaultStore,
+    LoanRecord,
+    MovementRecord,
+    RecurringRecord,
+    SpaceRecord,
+    WebhookRecord,
+)
 from app.validation.schemas import (
+    AccountAdjustmentInput,
+    BatchMovementsInput,
     CreateApiKeyInput,
     CreateCreditCardInput,
+    CreateFxRateInput,
     CreateGoalInput,
+    CreateLoanInput,
     CreateMovementInput,
+    CreateRecurringInput,
+    CreateTransferInput,
+    CreateWebhookInput,
     ListMovementsQuery,
+    PatchBudgetInput,
+    PayCreditCardInput,
+    PayLoanInput,
+    PayRecurringInput,
     SummaryQuery,
+    UpdateAccountInput,
+    UpdateCreditCardInput,
     UpdateMovementInput,
     UpsertBudgetInput,
     UpsertGoalInput,
@@ -44,12 +81,7 @@ from app.validation.schemas import (
 )
 
 DEFAULT_USD_COP_RATE = 4200.0
-
-
-def normalize_query(text: str) -> str:
-    decomposed = unicodedata.normalize("NFD", text)
-    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return stripped.lower().strip()
+NON_EXPENSE_TYPES = {"income", "saving", "adjustment", "transfer", "card_payment", "loan_payment"}
 
 
 def resolve_default_space(
@@ -65,18 +97,20 @@ def resolve_default_space(
     return spaces[0]
 
 
-async def fetch_live_usd_to_cop_rate() -> float:
+async def fetch_live_fx_rate(base: str = "USD", quote_ccy: str = "COP") -> tuple[float, str]:
+    if base == quote_ccy:
+        return 1.0, "identity"
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            res = await client.get("https://open.er-api.com/v6/latest/USD")
+            res = await client.get(f"https://open.er-api.com/v6/latest/{base}")
         if res.is_success:
             data = res.json()
-            cop = data.get("rates", {}).get("COP") if isinstance(data, dict) else None
-            if isinstance(cop, (int, float)) and cop > 0:
-                return float(cop)
+            rate = data.get("rates", {}).get(quote_ccy) if isinstance(data, dict) else None
+            if isinstance(rate, (int, float)) and rate > 0:
+                return float(rate), "open.er-api.com"
     except Exception:
         pass
-    return DEFAULT_USD_COP_RATE
+    return (DEFAULT_USD_COP_RATE if base == "USD" and quote_ccy == "COP" else 1.0), "fallback"
 
 
 async def authenticate_request(
@@ -103,7 +137,6 @@ async def authenticate_request(
             rate,
         )
 
-    # Path A: Per-user API Key (`gv_live_...`)
     if raw_token.startswith("gv_live_"):
         if require_jwt:
             return None, json_response(
@@ -166,7 +199,6 @@ async def authenticate_request(
             None,
         )
 
-    # Path B: Supabase Google OAuth Session JWT
     if allow_jwt and JWT_PATTERN.match(raw_token):
         verified = await store.verify_supabase_jwt(raw_token)
         if not verified:
@@ -202,6 +234,256 @@ def _store_unavailable(rate: RateLimitDecision | None) -> Response:
         503,
         rate,
     )
+
+
+async def _adjust_account_balance_if_tracked(
+    store: GoldVaultStore,
+    user_id: str,
+    space: SpaceRecord,
+    account_name: str,
+    delta: float,
+    as_of: str,
+) -> AccountRecord | None:
+    stored = await store.list_accounts(user_id, space["id"])
+    target = normalize_text(account_name)
+    match = next((a for a in stored if normalize_text(a["name"]) == target), None)
+    if match is None:
+        return None
+    updated: AccountRecord = {
+        **match,
+        "balance": round(float(match.get("balance", 0)) + delta, 2),
+        "balance_as_of": as_of,
+    }
+    return await store.upsert_account(updated)
+
+
+async def _find_or_materialize_account(
+    store: GoldVaultStore,
+    user_id: str,
+    space: SpaceRecord,
+    account_id_or_name: str,
+) -> AccountRecord | None:
+    stored = await store.list_accounts(user_id, space["id"])
+    target = normalize_text(account_id_or_name)
+    for rec in stored:
+        if rec["id"] == account_id_or_name or normalize_text(rec["name"]) == target:
+            return rec
+    for name in space.get("accounts") or []:
+        gen_id = slugify_id("acc", name)
+        if gen_id == account_id_or_name or normalize_text(name) == target:
+            return {
+                "id": gen_id,
+                "user_id": user_id,
+                "space_id": space["id"],
+                "name": name,
+                "type": "bank",
+                "currency": "COP",
+                "balance": 0.0,
+                "balance_as_of": None,
+            }
+    return None
+
+
+async def _find_or_materialize_card(
+    store: GoldVaultStore,
+    user_id: str,
+    space: SpaceRecord,
+    card_id_or_name: str,
+) -> CreditCardRecord | None:
+    stored = await store.list_credit_cards(user_id, space["id"])
+    target = normalize_text(card_id_or_name)
+    for rec in stored:
+        if rec["id"] == card_id_or_name or normalize_text(rec["name"]) == target:
+            return rec
+    for name in space.get("credit_cards") or []:
+        gen_id = slugify_id("cc", name)
+        if gen_id == card_id_or_name or normalize_text(name) == target:
+            return {
+                "id": gen_id,
+                "user_id": user_id,
+                "space_id": space["id"],
+                "name": name,
+                "credit_limit": 0.0,
+                "statement_balance": 0.0,
+                "current_balance": 0.0,
+                "cut_day": None,
+                "due_day": None,
+                "minimum_payment": 0.0,
+                "currency": "COP",
+            }
+    return None
+
+
+async def _create_single_movement_internal(
+    store: GoldVaultStore,
+    user_id: str,
+    spaces: list[SpaceRecord],
+    inp: CreateMovementInput,
+    header_idempotency_key: str | None = None,
+) -> tuple[int, MovementRecord, list[MovementRecord] | None, bool, str | None]:
+    """
+    Core movement creation with strict idempotency, USD FX conversion, credit card
+    installments splitting, and automatic balance tracking.
+    Returns (http_status, primary_movement, all_installments_or_none, was_deduplicated, error_msg).
+    """
+    idem_key = (header_idempotency_key or inp.idempotency_key or "").strip() or None
+    ext_ref = (inp.external_ref or "").strip() or None
+
+    if idem_key or ext_ref:
+        existing = await store.find_movement_by_idempotency(
+            user_id, idempotency_key=idem_key, external_ref=ext_ref
+        )
+        if existing is not None:
+            return 200, existing, None, True, None
+
+    space = resolve_default_space(spaces, inp.space_id)
+    if not space:
+        return 404, {}, None, False, "Space not found for this user."
+
+    mov_date = inp.date or current_iso_date()
+    is_usd = inp.currency == "USD"
+    resolved_fx = inp.fx_rate
+    if is_usd and resolved_fx is None:
+        stored_fx = await store.get_fx_rate(user_id, mov_date, "USD", "COP")
+        if stored_fx is not None:
+            resolved_fx = float(stored_fx["rate"])
+        else:
+            resolved_fx, _ = await fetch_live_fx_rate("USD", "COP")
+
+    amount_cop = (
+        round(inp.amount * (resolved_fx or DEFAULT_USD_COP_RATE)) if is_usd else round(inp.amount)
+    )
+
+    has_card_shorthand = bool(inp.credit_card and inp.credit_card.strip())
+    resolved_method: str = (
+        "account"
+        if inp.type == "income"
+        else ("credit_card" if has_card_shorthand else inp.payment_method)
+    )
+    space_accounts = space.get("accounts") or []
+    space_cards = space.get("credit_cards") or []
+    space_sources = space.get("sources") or []
+
+    if resolved_method == "credit_card":
+        resolved_account = (
+            (inp.credit_card or "").strip()
+            or (inp.account or "").strip()
+            or (space_cards[0] if space_cards else "Tarjeta de crédito")
+        )
+        existing_cards = list(space_cards)
+        if not any(normalize_text(c) == normalize_text(resolved_account) for c in existing_cards):
+            existing_cards.append(resolved_account)
+            await store.upsert_space({**space, "credit_cards": existing_cards})
+    else:
+        resolved_account = (inp.account or "").strip() or (
+            space_accounts[0] if space_accounts else "Efectivo"
+        )
+
+    resolved_source = (
+        inp.source
+        if inp.source is not None
+        else ((space_sources[0] if space_sources else "Ingreso") if inp.type == "income" else None)
+    )
+
+    # Handle credit card installments splitting
+    if inp.installments is not None:
+        count = inp.installments.count
+        first_due_ym = inp.installments.first_due_ym
+        group_id = generate_secure_id("inst")
+        base_share = amount_cop // count
+        remainder = amount_cop - (base_share * count)
+        created_rows: list[MovementRecord] = []
+
+        for idx in range(count):
+            share = base_share + (remainder if idx == 0 else 0)
+            due_dt = add_months_ym(first_due_ym, idx, day=1)
+            inst_record: MovementRecord = {
+                "id": generate_secure_id("mv"),
+                "user_id": user_id,
+                "space_id": space["id"],
+                "date": mov_date if idx == 0 else due_dt,
+                "due_date": due_dt,
+                "type": inp.type,
+                "desc": f"{inp.desc or 'Compra'} ({idx + 1}/{count})",
+                "amount": share,
+                "category": (inp.category or "Otros") if inp.type == "expense" else None,
+                "account": resolved_account,
+                "payment_method": "credit_card" if resolved_method == "credit_card" else "account",
+                "status": "paid" if idx == 0 and inp.status == "paid" else "planned",
+                "goal_id": inp.goal_id if inp.type == "saving" else None,
+                "source": resolved_source,
+                "external_ref": f"{ext_ref}#{idx + 1}" if ext_ref else None,
+                "idempotency_key": f"{idem_key}#{idx + 1}" if idem_key else None,
+                "installments": {
+                    "count": count,
+                    "index": idx + 1,
+                    "first_due_ym": first_due_ym,
+                    "group_id": group_id,
+                },
+                "orig_currency": "USD" if is_usd else inp.orig_currency,
+                "orig_amount": round(inp.amount / count, 2) if is_usd else inp.orig_amount,
+                "fx_rate": (resolved_fx or DEFAULT_USD_COP_RATE) if is_usd else inp.fx_rate,
+            }
+            created_rows.append(await store.create_movement(inst_record))
+
+        if resolved_method == "credit_card":
+            card = await _find_or_materialize_card(store, user_id, space, resolved_account)
+            if card is not None:
+                await store.upsert_credit_card(
+                    {
+                        **card,
+                        "current_balance": round(
+                            float(card.get("current_balance", 0)) + amount_cop, 2
+                        ),
+                    }
+                )
+
+        return 201, created_rows[0], created_rows, False, None
+
+    record: MovementRecord = {
+        "id": generate_secure_id("mv"),
+        "user_id": user_id,
+        "space_id": space["id"],
+        "date": mov_date,
+        "due_date": inp.due_date,
+        "type": inp.type,
+        "desc": inp.desc,
+        "amount": amount_cop,
+        "category": (inp.category or "Otros") if inp.type == "expense" else None,
+        "account": resolved_account,
+        "payment_method": "credit_card" if resolved_method == "credit_card" else "account",
+        "status": "paid" if inp.type == "income" else inp.status,
+        "goal_id": inp.goal_id if inp.type == "saving" else None,
+        "source": resolved_source,
+        "external_ref": ext_ref,
+        "idempotency_key": idem_key,
+        "orig_currency": "USD" if is_usd else inp.orig_currency,
+        "orig_amount": inp.amount if is_usd else inp.orig_amount,
+        "fx_rate": (resolved_fx or DEFAULT_USD_COP_RATE) if is_usd else inp.fx_rate,
+    }
+    created = await store.create_movement(record)
+
+    # Update tracked account or credit card balance automatically
+    if resolved_method == "credit_card" and inp.type == "expense":
+        card = await _find_or_materialize_card(store, user_id, space, resolved_account)
+        if card is not None:
+            await store.upsert_credit_card(
+                {
+                    **card,
+                    "current_balance": round(float(card.get("current_balance", 0)) + amount_cop, 2),
+                }
+            )
+    elif resolved_method == "account":
+        if inp.type == "income":
+            await _adjust_account_balance_if_tracked(
+                store, user_id, space, resolved_account, amount_cop, mov_date
+            )
+        elif inp.type in {"expense", "saving"}:
+            await _adjust_account_balance_if_tracked(
+                store, user_id, space, resolved_account, -amount_cop, mov_date
+            )
+
+    return 201, created, None, False, None
 
 
 def create_api_router() -> APIRouter:
@@ -277,11 +559,7 @@ def create_api_router() -> APIRouter:
                 rate,
             )
         profile = await store.upsert_profile(
-            {
-                "user_id": auth.user_id,
-                "display_name": parsed.display_name,
-                "avatar": parsed.avatar,
-            }
+            {"user_id": auth.user_id, "display_name": parsed.display_name, "avatar": parsed.avatar}
         )
         return json_response({"ok": True, "profile": profile}, 200, rate)
 
@@ -320,8 +598,6 @@ def create_api_router() -> APIRouter:
                 rate,
             )
         raw_key = generate_raw_api_key()
-        key_hash = sha256_hex(raw_key)
-        key_prefix = raw_key[:16]
         expires_at = (
             (datetime.now(UTC) + timedelta(days=parsed.expires_in_days))
             .isoformat()
@@ -333,8 +609,8 @@ def create_api_router() -> APIRouter:
             {
                 "user_id": auth.user_id,
                 "name": parsed.name,
-                "key_prefix": key_prefix,
-                "key_hash": key_hash,
+                "key_prefix": raw_key[:16],
+                "key_hash": sha256_hex(raw_key),
                 "scopes": list(parsed.scopes),
                 "expires_at": expires_at,
                 "revoked_at": None,
@@ -452,7 +728,7 @@ def create_api_router() -> APIRouter:
         saved = await store.upsert_space(space_payload)
         return json_response({"ok": True, "space": saved}, 200, rate)
 
-    # ── Accounts, Credit Cards & Budgets Routes ─────────────────────────────────
+    # ── P1: Accounts & Balances Routes ──────────────────────────────────────────
 
     @router.get("/accounts")
     async def list_accounts(request: Request, background_tasks: BackgroundTasks) -> Response:
@@ -469,15 +745,117 @@ def create_api_router() -> APIRouter:
             return json_response(
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
+        stored = await store.list_accounts(auth.user_id, space["id"])
+        merged = merge_space_accounts(space, stored, auth.user_id)
+        return json_response({"ok": True, "space_id": space["id"], "accounts": merged}, 200, rate)
+
+    @router.patch("/accounts/{account_id}")
+    async def update_account(
+        account_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(account_id).strip()
+        if not clean_id or len(clean_id) > 80:
+            return json_response({"ok": False, "error": "Invalid account identifier."}, 400, rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = UpdateAccountInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        existing = await _find_or_materialize_account(store, auth.user_id, space, clean_id)
+        if existing is None:
+            return json_response({"ok": False, "error": "Account not found."}, 404, rate)
+        updated: AccountRecord = {
+            **existing,
+            "balance": round(parsed.balance, 2),
+            "balance_as_of": parsed.balance_as_of or current_iso_date(),
+            "currency": parsed.currency or existing.get("currency", "COP"),
+            "type": parsed.type or existing.get("type", "bank"),
+        }
+        saved = await store.upsert_account(updated)
+        return json_response({"ok": True, "account": format_account(saved)}, 200, rate)
+
+    @router.post("/accounts/{account_id}/adjustments")
+    async def adjust_account(
+        account_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(account_id).strip()
+        if not clean_id or len(clean_id) > 80:
+            return json_response({"ok": False, "error": "Invalid account identifier."}, 400, rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = AccountAdjustmentInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        existing = await _find_or_materialize_account(store, auth.user_id, space, clean_id)
+        if existing is None:
+            return json_response({"ok": False, "error": "Account not found."}, 404, rate)
+        adj_date = parsed.date or current_iso_date()
+        new_balance = round(float(existing.get("balance", 0)) + parsed.amount, 2)
+        saved_acct = await store.upsert_account(
+            {**existing, "balance": new_balance, "balance_as_of": adj_date}
+        )
+        mv: MovementRecord = {
+            "id": generate_secure_id("mv"),
+            "user_id": auth.user_id,
+            "space_id": space["id"],
+            "date": adj_date,
+            "type": "adjustment",
+            "desc": parsed.reason,
+            "amount": round(abs(parsed.amount)),
+            "category": None,
+            "account": existing["name"],
+            "payment_method": "account",
+            "status": "paid",
+            "source": "adjustment",
+        }
+        created_mv = await store.create_movement(mv)
         return json_response(
-            {
-                "ok": True,
-                "space_id": space["id"],
-                "accounts": list(space.get("accounts") or []),
-            },
-            200,
+            {"ok": True, "account": format_account(saved_acct), "movement": created_mv},
+            201,
             rate,
         )
+
+    # ── P1: Credit Cards Routes ─────────────────────────────────────────────────
 
     @router.get("/credit-cards")
     async def list_credit_cards(request: Request, background_tasks: BackgroundTasks) -> Response:
@@ -494,15 +872,472 @@ def create_api_router() -> APIRouter:
             return json_response(
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
+        stored = await store.list_credit_cards(auth.user_id, space["id"])
+        merged = merge_space_credit_cards(space, stored)
+        return json_response(
+            {"ok": True, "space_id": space["id"], "credit_cards": merged}, 200, rate
+        )
+
+    @router.post("/credit-cards")
+    async def create_credit_card(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = CreateCreditCardInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        existing_names = list(space.get("credit_cards") or [])
+        card_name = parsed.name.strip()
+        already_exists = any(normalize_text(c) == normalize_text(card_name) for c in existing_names)
+        if not already_exists:
+            existing_names.append(card_name)
+            await store.upsert_space({**space, "credit_cards": existing_names})
+        card_rec: CreditCardRecord = {
+            "id": slugify_id("cc", card_name),
+            "user_id": auth.user_id,
+            "space_id": space["id"],
+            "name": card_name,
+            "credit_limit": float(parsed.limit or 0),
+            "statement_balance": 0.0,
+            "current_balance": 0.0,
+            "cut_day": parsed.cut_day,
+            "due_day": parsed.due_day,
+            "minimum_payment": 0.0,
+            "currency": parsed.currency,
+        }
+        try:
+            saved_card = await store.upsert_credit_card(card_rec)
+        except Exception:
+            saved_card = card_rec
         return json_response(
             {
                 "ok": True,
                 "space_id": space["id"],
-                "credit_cards": list(space.get("credit_cards") or []),
+                "credit_card": format_credit_card(saved_card),
+                "credit_cards": existing_names,
             },
+            200 if already_exists else 201,
+            rate,
+        )
+
+    @router.patch("/credit-cards/{card_id}")
+    async def update_credit_card(
+        card_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(card_id).strip()
+        if not clean_id or len(clean_id) > 80:
+            return json_response(
+                {"ok": False, "error": "Invalid credit card identifier."}, 400, rate
+            )
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = UpdateCreditCardInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        existing = await _find_or_materialize_card(store, auth.user_id, space, clean_id)
+        if existing is None:
+            return json_response({"ok": False, "error": "Credit card not found."}, 404, rate)
+        updated: CreditCardRecord = {**existing}
+        if parsed.limit is not None:
+            updated["credit_limit"] = parsed.limit
+        if parsed.statement_balance is not None:
+            updated["statement_balance"] = parsed.statement_balance
+        if parsed.current_balance is not None:
+            updated["current_balance"] = parsed.current_balance
+        if parsed.minimum_payment is not None:
+            updated["minimum_payment"] = parsed.minimum_payment
+        if parsed.cut_day is not None:
+            updated["cut_day"] = parsed.cut_day
+        if parsed.due_day is not None:
+            updated["due_day"] = parsed.due_day
+        if parsed.currency is not None:
+            updated["currency"] = parsed.currency
+        saved = await store.upsert_credit_card(updated)
+        return json_response({"ok": True, "credit_card": format_credit_card(saved)}, 200, rate)
+
+    @router.post("/credit-cards/{card_id}/payments")
+    async def pay_credit_card(
+        card_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(card_id).strip()
+        if not clean_id or len(clean_id) > 80:
+            return json_response(
+                {"ok": False, "error": "Invalid credit card identifier."}, 400, rate
+            )
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = PayCreditCardInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        card = await _find_or_materialize_card(store, auth.user_id, space, clean_id)
+        if card is None:
+            return json_response({"ok": False, "error": "Credit card not found."}, 404, rate)
+
+        pay_date = parsed.date or current_iso_date()
+        is_usd = parsed.currency == "USD"
+        fx_rate_val = DEFAULT_USD_COP_RATE
+        if is_usd:
+            stored_fx = await store.get_fx_rate(auth.user_id, pay_date, "USD", "COP")
+            if stored_fx:
+                fx_rate_val = float(stored_fx["rate"])
+            else:
+                fx_rate_val, _ = await fetch_live_fx_rate("USD", "COP")
+        amount_cop = round(parsed.amount * fx_rate_val) if is_usd else round(parsed.amount)
+
+        new_current = round(max(0.0, float(card.get("current_balance", 0)) - amount_cop), 2)
+        new_statement = round(max(0.0, float(card.get("statement_balance", 0)) - amount_cop), 2)
+        saved_card = await store.upsert_credit_card(
+            {**card, "current_balance": new_current, "statement_balance": new_statement}
+        )
+        await _adjust_account_balance_if_tracked(
+            store, auth.user_id, space, parsed.account, -amount_cop, pay_date
+        )
+
+        # Accounting rule: credit card payment reduces debt and is NOT a new expense
+        mv: MovementRecord = {
+            "id": generate_secure_id("mv"),
+            "user_id": auth.user_id,
+            "space_id": space["id"],
+            "date": pay_date,
+            "type": "card_payment",
+            "desc": f"Pago tarjeta {card['name']}",
+            "amount": amount_cop,
+            "category": None,
+            "account": parsed.account,
+            "payment_method": "account",
+            "status": "paid",
+            "source": card["name"],
+            "orig_currency": "USD" if is_usd else None,
+            "orig_amount": parsed.amount if is_usd else None,
+            "fx_rate": fx_rate_val if is_usd else None,
+        }
+        created_mv = await store.create_movement(mv)
+        return json_response(
+            {"ok": True, "credit_card": format_credit_card(saved_card), "movement": created_mv},
+            201,
+            rate,
+        )
+
+    @router.delete("/credit-cards/{card_name}")
+    async def delete_credit_card(
+        card_name: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_name = unquote(card_name).strip()
+        if not clean_name or len(clean_name) > 80:
+            return json_response({"ok": False, "error": "Invalid credit card name."}, 400, rate)
+        raw_space = request.query_params.get("space_id")
+        if raw_space and not is_safe_id(raw_space):
+            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, raw_space)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        existing = list(space.get("credit_cards") or [])
+        target = normalize_text(clean_name)
+        remaining = [
+            c for c in existing if normalize_text(c) != target and slugify_id("cc", c) != clean_name
+        ]
+        if len(remaining) == len(existing):
+            return json_response({"ok": False, "error": "Credit card not found."}, 404, rate)
+        await store.upsert_space({**space, "credit_cards": remaining})
+        await store.delete_credit_card_record(auth.user_id, slugify_id("cc", clean_name))
+        return json_response(
+            {"ok": True, "space_id": space["id"], "credit_cards": remaining}, 200, rate
+        )
+
+    # ── P2: Loans Routes ────────────────────────────────────────────────────────
+
+    @router.get("/loans")
+    async def list_loans(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks)
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        raw_space = request.query_params.get("space_id")
+        if raw_space and not is_safe_id(raw_space):
+            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
+        loans = await store.list_loans(auth.user_id, raw_space)
+        return json_response({"ok": True, "loans": [enrich_loan(ln) for ln in loans]}, 200, rate)
+
+    @router.post("/loans")
+    async def create_loan(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = CreateLoanInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        loan_rec: LoanRecord = {
+            "id": generate_secure_id("loan"),
+            "user_id": auth.user_id,
+            "space_id": space["id"],
+            "name": parsed.name,
+            "principal": parsed.principal,
+            "balance": parsed.principal,
+            "currency": parsed.currency,
+            "annual_rate": parsed.annual_rate,
+            "term_months": parsed.term_months,
+            "cuota": parsed.cuota,
+            "first_due_date": parsed.first_due_date,
+            "payment_day": parsed.payment_day,
+            "account": parsed.account,
+            "paid_count": 0,
+            "notes": parsed.notes,
+        }
+        saved = await store.upsert_loan(loan_rec)
+        return json_response({"ok": True, "loan": enrich_loan(saved)}, 201, rate)
+
+    @router.get("/loans/{loan_id}/schedule")
+    async def loan_schedule(
+        loan_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks)
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(loan_id)
+        if not is_safe_id(clean_id):
+            return json_response({"ok": False, "error": "Invalid loan identifier."}, 400, rate)
+        loan = await store.get_loan(auth.user_id, clean_id)
+        if not loan:
+            return json_response({"ok": False, "error": "Loan not found."}, 404, rate)
+        return json_response(
+            {"ok": True, "loan": enrich_loan(loan), "schedule": build_loan_schedule(loan)},
             200,
             rate,
         )
+
+    @router.post("/loans/{loan_id}/payments")
+    async def pay_loan(
+        loan_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(loan_id)
+        if not is_safe_id(clean_id):
+            return json_response({"ok": False, "error": "Invalid loan identifier."}, 400, rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = PayLoanInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        loan = await store.get_loan(auth.user_id, clean_id)
+        if not loan:
+            return json_response({"ok": False, "error": "Loan not found."}, 404, rate)
+
+        pay_date = parsed.date or current_iso_date()
+        new_balance = round(max(0.0, float(loan.get("balance", 0)) - parsed.amount), 2)
+        new_paid_count = int(loan.get("paid_count", 0)) + (0 if parsed.extra else 1)
+        saved_loan = await store.upsert_loan(
+            {**loan, "balance": new_balance, "paid_count": new_paid_count}
+        )
+
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, loan.get("space_id"))
+        if space:
+            await _adjust_account_balance_if_tracked(
+                store, auth.user_id, space, parsed.account, -parsed.amount, pay_date
+            )
+
+        # Accounting rule: loan payment reduces debt and is NOT a new expense
+        mv: MovementRecord = {
+            "id": generate_secure_id("mv"),
+            "user_id": auth.user_id,
+            "space_id": loan["space_id"],
+            "date": pay_date,
+            "type": "loan_payment",
+            "desc": f"{'Abono extra' if parsed.extra else 'Cuota'} préstamo {loan['name']}",
+            "amount": round(parsed.amount),
+            "category": None,
+            "account": parsed.account,
+            "payment_method": "account",
+            "status": "paid",
+            "source": loan["id"],
+        }
+        created_mv = await store.create_movement(mv)
+        return json_response(
+            {"ok": True, "loan": enrich_loan(saved_loan), "movement": created_mv}, 201, rate
+        )
+
+    # ── P2: Transfers Route ─────────────────────────────────────────────────────
+
+    @router.post("/transfers")
+    async def create_transfer(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = CreateTransferInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        if normalize_text(parsed.from_account) == normalize_text(parsed.to_account):
+            return json_response(
+                {"ok": False, "error": "from_account and to_account must be different."}, 400, rate
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+
+        tx_date = parsed.date or current_iso_date()
+        is_usd = parsed.currency == "USD"
+        fx_val = DEFAULT_USD_COP_RATE
+        if is_usd:
+            stored_fx = await store.get_fx_rate(auth.user_id, tx_date, "USD", "COP")
+            if stored_fx:
+                fx_val = float(stored_fx["rate"])
+            else:
+                fx_val, _ = await fetch_live_fx_rate("USD", "COP")
+        amount_cop = round(parsed.amount * fx_val) if is_usd else round(parsed.amount)
+
+        from_acct = await _adjust_account_balance_if_tracked(
+            store, auth.user_id, space, parsed.from_account, -amount_cop, tx_date
+        )
+        to_acct = await _adjust_account_balance_if_tracked(
+            store, auth.user_id, space, parsed.to_account, amount_cop, tx_date
+        )
+
+        # Accounting rule: internal transfer is neither income nor expense
+        mv: MovementRecord = {
+            "id": generate_secure_id("mv"),
+            "user_id": auth.user_id,
+            "space_id": space["id"],
+            "date": tx_date,
+            "type": "transfer",
+            "desc": parsed.note or f"Transferencia {parsed.from_account} → {parsed.to_account}",
+            "amount": amount_cop,
+            "category": None,
+            "account": parsed.from_account,
+            "payment_method": "account",
+            "status": "paid",
+            "source": parsed.to_account,
+            "orig_currency": "USD" if is_usd else None,
+            "orig_amount": parsed.amount if is_usd else None,
+            "fx_rate": fx_val if is_usd else None,
+        }
+        created_mv = await store.create_movement(mv)
+        return json_response(
+            {
+                "ok": True,
+                "movement": created_mv,
+                "from_account": format_account(from_acct) if from_acct else parsed.from_account,
+                "to_account": format_account(to_acct) if to_acct else parsed.to_account,
+            },
+            201,
+            rate,
+        )
+
+    # ── P3: Budgets Routes ──────────────────────────────────────────────────────
 
     @router.get("/budgets")
     async def list_budgets(request: Request, background_tasks: BackgroundTasks) -> Response:
@@ -540,17 +1375,21 @@ def create_api_router() -> APIRouter:
             spent = spent_by_cat.get(cat, 0)
             items.append(
                 {
+                    "id": slugify_id("bdg", cat),
                     "category": cat,
+                    "limit": cap_int,
                     "budget": cap_int,
                     "spent": spent,
                     "remaining": cap_int - spent,
                     "budget_pct": round((spent / cap_int) * 100) if cap_int > 0 else None,
+                    "period": "month",
                 }
             )
         return json_response(
             {"ok": True, "space_id": space["id"], "ym": ym, "budgets": items}, 200, rate
         )
 
+    @router.post("/budgets")
     @router.put("/budgets")
     async def upsert_budget(request: Request, background_tasks: BackgroundTasks) -> Response:
         rate = _get_rate(request)
@@ -585,20 +1424,36 @@ def create_api_router() -> APIRouter:
             budgets_map[parsed.category] = parsed.amount
         await store.upsert_space({**space, "budgets": budgets_map})
         return json_response(
-            {"ok": True, "space_id": space["id"], "budgets": budgets_map}, 200, rate
+            {
+                "ok": True,
+                "space_id": space["id"],
+                "budget": {
+                    "id": slugify_id("bdg", parsed.category),
+                    "category": parsed.category,
+                    "limit": parsed.amount,
+                    "currency": parsed.currency,
+                    "period": parsed.period,
+                },
+                "budgets": budgets_map,
+            },
+            200,
+            rate,
         )
 
-    @router.post("/credit-cards")
-    async def create_credit_card(request: Request, background_tasks: BackgroundTasks) -> Response:
+    @router.patch("/budgets/{budget_id}")
+    async def patch_budget(
+        budget_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
         rate = _get_rate(request)
         auth, store, err = await _auth(request, background_tasks, required_scope="write")
         if err or not auth or not store:
             return err or _store_unavailable(rate)
+        clean_id = unquote(budget_id).strip()
         ok, body, status, msg = await read_bounded_json_body(request)
         if not ok:
             return json_response({"ok": False, "error": msg}, status, rate)
         try:
-            parsed = CreateCreditCardInput.model_validate(body)
+            parsed = PatchBudgetInput.model_validate(body)
         except ValidationError as exc:
             return json_response(
                 {
@@ -615,47 +1470,274 @@ def create_api_router() -> APIRouter:
             return json_response(
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
-        existing = list(space.get("credit_cards") or [])
-        card_name = parsed.name.strip()
-        already_exists = any(normalize_query(c) == normalize_query(card_name) for c in existing)
-        if not already_exists:
-            existing.append(card_name)
-            await store.upsert_space({**space, "credit_cards": existing})
+        budgets_map = dict(space.get("budgets") or {})
+        target_cat = next(
+            (
+                cat
+                for cat in budgets_map
+                if slugify_id("bdg", cat) == clean_id
+                or normalize_text(cat) == normalize_text(clean_id)
+            ),
+            None,
+        )
+        if target_cat is None:
+            return json_response({"ok": False, "error": "Budget not found."}, 404, rate)
+        if parsed.amount == 0:
+            budgets_map.pop(target_cat, None)
+        else:
+            budgets_map[target_cat] = parsed.amount
+        await store.upsert_space({**space, "budgets": budgets_map})
         return json_response(
-            {"ok": True, "space_id": space["id"], "credit_cards": existing},
-            200 if already_exists else 201,
+            {"ok": True, "space_id": space["id"], "category": target_cat, "limit": parsed.amount},
+            200,
             rate,
         )
 
-    @router.delete("/credit-cards/{card_name}")
-    async def delete_credit_card(
-        card_name: str, request: Request, background_tasks: BackgroundTasks
+    # ── P3: Recurring Routes ────────────────────────────────────────────────────
+
+    @router.get("/recurring")
+    async def list_recurring(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks)
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        raw_space = request.query_params.get("space_id")
+        if raw_space and not is_safe_id(raw_space):
+            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
+        items = await store.list_recurring(auth.user_id, raw_space)
+        return json_response(
+            {"ok": True, "recurring": [format_recurring(it) for it in items]}, 200, rate
+        )
+
+    @router.post("/recurring")
+    async def create_recurring(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = CreateRecurringInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        rec: RecurringRecord = {
+            "id": generate_secure_id("rec"),
+            "user_id": auth.user_id,
+            "space_id": space["id"],
+            "desc": parsed.desc,
+            "amount": parsed.amount,
+            "category": parsed.category,
+            "account": parsed.account,
+            "credit_card": parsed.credit_card,
+            "day": parsed.day,
+            "active": parsed.active,
+            "last_paid_date": None,
+        }
+        saved = await store.upsert_recurring(rec)
+        return json_response({"ok": True, "recurring": format_recurring(saved)}, 201, rate)
+
+    @router.post("/recurring/{rec_id}/pay")
+    async def pay_recurring(
+        rec_id: str, request: Request, background_tasks: BackgroundTasks
     ) -> Response:
         rate = _get_rate(request)
         auth, store, err = await _auth(request, background_tasks, required_scope="write")
         if err or not auth or not store:
             return err or _store_unavailable(rate)
-        clean_name = unquote(card_name).strip()
-        if not clean_name or len(clean_name) > 80:
-            return json_response({"ok": False, "error": "Invalid credit card name."}, 400, rate)
-        raw_space = request.query_params.get("space_id")
-        if raw_space and not is_safe_id(raw_space):
-            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
-        spaces = await store.list_spaces(auth.user_id)
-        space = resolve_default_space(spaces, raw_space)
-        if not space:
+        clean_id = unquote(rec_id)
+        if not is_safe_id(clean_id):
+            return json_response({"ok": False, "error": "Invalid recurring identifier."}, 400, rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = PayRecurringInput.model_validate(body)
+        except ValidationError as exc:
             return json_response(
-                {"ok": False, "error": "Space not found for this user."}, 404, rate
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
             )
-        existing = list(space.get("credit_cards") or [])
-        target = normalize_query(clean_name)
-        remaining = [c for c in existing if normalize_query(c) != target]
-        if len(remaining) == len(existing):
-            return json_response({"ok": False, "error": "Credit card not found."}, 404, rate)
-        await store.upsert_space({**space, "credit_cards": remaining})
-        return json_response(
-            {"ok": True, "space_id": space["id"], "credit_cards": remaining}, 200, rate
+        rec = await store.get_recurring(auth.user_id, clean_id)
+        if not rec:
+            return json_response({"ok": False, "error": "Recurring item not found."}, 404, rate)
+
+        pay_date = parsed.date or current_iso_date()
+        pay_amount = parsed.amount if parsed.amount is not None else float(rec["amount"])
+        spaces = await store.list_spaces(auth.user_id)
+        mv_inp = CreateMovementInput(
+            space_id=rec["space_id"],
+            date=pay_date,
+            type="expense",
+            amount=pay_amount,
+            desc=rec["desc"],
+            category=rec.get("category"),
+            account=rec.get("account"),
+            credit_card=rec.get("credit_card"),
+            source="recurring",
+            external_ref=f"recurring:{rec['id']}:{pay_date[:7]}",
+            status="paid",
         )
+        mv_status, created_mv, _, deduped, mv_err = await _create_single_movement_internal(
+            store, auth.user_id, spaces, mv_inp
+        )
+        if mv_err:
+            return json_response({"ok": False, "error": mv_err}, mv_status, rate)
+        updated_rec = await store.upsert_recurring({**rec, "last_paid_date": pay_date})
+        return json_response(
+            {
+                "ok": True,
+                "idempotent": deduped,
+                "recurring": format_recurring(updated_rec),
+                "movement": created_mv,
+            },
+            200 if deduped else 201,
+            rate,
+        )
+
+    # ── P3: FX Rates & Webhooks Routes ──────────────────────────────────────────
+
+    @router.get("/fx")
+    async def get_fx_rate(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks)
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        base = (request.query_params.get("base") or "USD").upper()
+        quote_ccy = (request.query_params.get("quote") or "COP").upper()
+        rate_date = request.query_params.get("date") or current_iso_date()
+        stored = await store.get_fx_rate(auth.user_id, rate_date, base, quote_ccy)
+        if stored:
+            return json_response(
+                {
+                    "ok": True,
+                    "base": stored["base"],
+                    "quote": stored["quote"],
+                    "date": stored["rate_date"],
+                    "rate": float(stored["rate"]),
+                    "source": stored.get("source", "manual"),
+                },
+                200,
+                rate,
+            )
+        live_rate, src = await fetch_live_fx_rate(base, quote_ccy)
+        return json_response(
+            {
+                "ok": True,
+                "base": base,
+                "quote": quote_ccy,
+                "date": rate_date,
+                "rate": live_rate,
+                "source": src,
+            },
+            200,
+            rate,
+        )
+
+    @router.post("/fx")
+    async def set_fx_rate(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = CreateFxRateInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        fx_rec: FxRateRecord = {
+            "user_id": auth.user_id,
+            "rate_date": parsed.date,
+            "base": parsed.base,
+            "quote": parsed.quote,
+            "rate": parsed.rate,
+            "source": parsed.source,
+        }
+        saved = await store.upsert_fx_rate(fx_rec)
+        return json_response(
+            {
+                "ok": True,
+                "fx": {
+                    "date": saved["rate_date"],
+                    "base": saved["base"],
+                    "quote": saved["quote"],
+                    "rate": float(saved["rate"]),
+                    "source": saved["source"],
+                },
+            },
+            201,
+            rate,
+        )
+
+    @router.get("/webhooks")
+    async def list_webhooks(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks)
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        hooks = await store.list_webhooks(auth.user_id)
+        return json_response({"ok": True, "webhooks": hooks}, 200, rate)
+
+    @router.post("/webhooks")
+    async def create_webhook(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = CreateWebhookInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        hook: WebhookRecord = {
+            "id": generate_secure_id("wh"),
+            "user_id": auth.user_id,
+            "url": parsed.url,
+            "events": list(parsed.events),
+            "active": True,
+        }
+        saved = await store.insert_webhook(hook)
+        return json_response({"ok": True, "webhook": saved}, 201, rate)
 
     # ── Summary Route ───────────────────────────────────────────────────────────
 
@@ -665,9 +1747,8 @@ def create_api_router() -> APIRouter:
         auth, store, err = await _auth(request, background_tasks)
         if err or not auth or not store:
             return err or _store_unavailable(rate)
-        raw_params = dict(request.query_params)
         try:
-            parsed = SummaryQuery.model_validate(raw_params)
+            parsed = SummaryQuery.model_validate(dict(request.query_params))
         except ValidationError as exc:
             return json_response(
                 {
@@ -688,7 +1769,7 @@ def create_api_router() -> APIRouter:
             )
 
         rows = await store.list_movements(auth.user_id, space_id=space["id"], ym=ym, limit=500)
-        active = [m for m in rows if m.get("status") != "cancelled"]
+        active = [m for m in rows if m.get("status") != "cancelled" and not m.get("deleted_at")]
 
         income = 0
         expense = 0
@@ -706,19 +1787,23 @@ def create_api_router() -> APIRouter:
                 income += amt
             elif mtype == "saving":
                 saving += amt
-            else:
+            elif mtype == "expense":
                 expense += amt
                 cat = m.get("category") or "Otros"
                 by_cat_map[cat] = by_cat_map.get(cat, 0) + amt
+            else:
+                # Accounting rules: transfer, adjustment, card_payment, loan_payment
+                # never inflate monthly income or expense totals.
+                continue
 
-            if mtype != "income":
+            if mtype in {"expense", "saving"}:
                 if m.get("payment_method") == "credit_card":
                     card = m.get("account") or "Tarjeta de crédito"
                     by_credit_card[card] = by_credit_card.get(card, 0) + amt
                 else:
                     acc = m.get("account") or "Sin cuenta"
                     by_account[acc] = by_account.get(acc, 0) + amt
-                if m.get("status") == "pending":
+                if m.get("status") in {"pending", "planned"}:
                     pending_count += 1
                     pending_total += amt
 
@@ -754,7 +1839,7 @@ def create_api_router() -> APIRouter:
         }
         return json_response({"ok": True, "summary": summary}, 200, rate)
 
-    # ── Movements Routes ────────────────────────────────────────────────────────
+    # ── Movements Routes (with Idempotency, Batch & Incremental Sync) ──────────
 
     @router.get("/movements")
     async def list_movements(request: Request, background_tasks: BackgroundTasks) -> Response:
@@ -762,9 +1847,8 @@ def create_api_router() -> APIRouter:
         auth, store, err = await _auth(request, background_tasks)
         if err or not auth or not store:
             return err or _store_unavailable(rate)
-        raw_params = dict(request.query_params)
         try:
-            filters = ListMovementsQuery.model_validate(raw_params)
+            filters = ListMovementsQuery.model_validate(dict(request.query_params))
         except ValidationError as exc:
             return json_response(
                 {
@@ -782,7 +1866,9 @@ def create_api_router() -> APIRouter:
             ym=filters.ym,
             movement_type=filters.type,
             status=filters.status,
+            external_ref=filters.external_ref,
             updated_since=filters.updated_since,
+            include_deleted=bool(filters.updated_since),
             limit=filters.limit,
         )
         if filters.payment_method:
@@ -790,24 +1876,76 @@ def create_api_router() -> APIRouter:
                 m for m in rows if (m.get("payment_method") or "account") == filters.payment_method
             ]
         if filters.category:
-            target = normalize_query(filters.category)
-            rows = [m for m in rows if normalize_query(m.get("category") or "") == target]
+            target = normalize_text(filters.category)
+            rows = [m for m in rows if normalize_text(m.get("category") or "") == target]
         if filters.account:
-            target = normalize_query(filters.account)
-            rows = [m for m in rows if normalize_query(m.get("account") or "") == target]
+            target = normalize_text(filters.account)
+            rows = [m for m in rows if normalize_text(m.get("account") or "") == target]
         if filters.q:
-            needle = normalize_query(filters.q)
+            needle = normalize_text(filters.q)
             rows = [
                 m
                 for m in rows
                 if needle
-                in normalize_query(
+                in normalize_text(
                     f"{m.get('desc') or ''} {m.get('category') or ''} "
-                    f"{m.get('account') or ''} {m.get('source') or ''}"
+                    f"{m.get('account') or ''} {m.get('source') or ''} {m.get('external_ref') or ''}"
                 )
             ]
 
         return json_response({"ok": True, "count": len(rows), "movements": rows}, 200, rate)
+
+    @router.post("/movements/batch")
+    async def batch_create_movements(
+        request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            batch = BatchMovementsInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        results: list[MovementRecord] = []
+        created_count = 0
+        dedup_count = 0
+        for item in batch.items:
+            st, mv, inst_list, deduped, err_msg = await _create_single_movement_internal(
+                store, auth.user_id, spaces, item
+            )
+            if err_msg:
+                return json_response({"ok": False, "error": err_msg}, st, rate)
+            if deduped:
+                dedup_count += 1
+                results.append(mv)
+            else:
+                created_count += 1
+                results.extend(inst_list if inst_list else [mv])
+
+        return json_response(
+            {
+                "ok": True,
+                "count": len(results),
+                "created_count": created_count,
+                "deduplicated_count": dedup_count,
+                "movements": results,
+            },
+            200 if created_count == 0 else 201,
+            rate,
+        )
 
     @router.post("/movements")
     async def create_movement(request: Request, background_tasks: BackgroundTasks) -> Response:
@@ -832,73 +1970,22 @@ def create_api_router() -> APIRouter:
             )
 
         spaces = await store.list_spaces(auth.user_id)
-        space = resolve_default_space(spaces, inp.space_id)
-        if not space:
-            return json_response(
-                {"ok": False, "error": "Space not found for this user."}, 404, rate
-            )
-
-        is_usd = inp.currency == "USD"
-        resolved_fx = (
-            (inp.fx_rate if inp.fx_rate is not None else await fetch_live_usd_to_cop_rate())
-            if is_usd
-            else inp.fx_rate
+        header_idem = request.headers.get("idempotency-key")
+        mv_status, created, inst_list, deduped, mv_err = await _create_single_movement_internal(
+            store, auth.user_id, spaces, inp, header_idempotency_key=header_idem
         )
-        amount_cop = (
-            round(inp.amount * (resolved_fx or DEFAULT_USD_COP_RATE))
-            if is_usd
-            else round(inp.amount)
-        )
-
-        has_card_shorthand = bool(inp.credit_card and inp.credit_card.strip())
-        resolved_method: str = (
-            "account"
-            if inp.type == "income"
-            else ("credit_card" if has_card_shorthand else inp.payment_method)
-        )
-        space_accounts = space.get("accounts") or []
-        space_cards = space.get("credit_cards") or []
-        space_sources = space.get("sources") or []
-
-        if resolved_method == "credit_card":
-            resolved_account = (
-                (inp.credit_card or "").strip()
-                or (inp.account or "").strip()
-                or (space_cards[0] if space_cards else "Tarjeta de crédito")
+        if mv_err:
+            return json_response({"ok": False, "error": mv_err}, mv_status, rate)
+        if not deduped:
+            background_tasks.add_task(
+                dispatch_webhooks, store, auth.user_id, "movement.created", dict(created)
             )
-            existing_cards = list(space_cards)
-            if not any(
-                normalize_query(c) == normalize_query(resolved_account) for c in existing_cards
-            ):
-                existing_cards.append(resolved_account)
-                await store.upsert_space({**space, "credit_cards": existing_cards})
-        else:
-            resolved_account = (inp.account or "").strip() or (
-                space_accounts[0] if space_accounts else "Efectivo"
-            )
-
-        record: MovementRecord = {
-            "id": generate_secure_id("mv"),
-            "user_id": auth.user_id,
-            "space_id": space["id"],
-            "date": inp.date or current_iso_date(),
-            "type": inp.type,
-            "desc": inp.desc,
-            "amount": amount_cop,
-            "category": (inp.category or "Otros") if inp.type == "expense" else None,
-            "account": resolved_account,
-            "payment_method": "credit_card" if resolved_method == "credit_card" else "account",
-            "status": "paid" if inp.type == "income" else inp.status,
-            "goal_id": inp.goal_id if inp.type == "saving" else None,
-            "source": (inp.source or (space_sources[0] if space_sources else "Ingreso"))
-            if inp.type == "income"
-            else None,
-            "orig_currency": "USD" if is_usd else inp.orig_currency,
-            "orig_amount": inp.amount if is_usd else inp.orig_amount,
-            "fx_rate": (resolved_fx or DEFAULT_USD_COP_RATE) if is_usd else inp.fx_rate,
-        }
-        created = await store.create_movement(record)
-        return json_response({"ok": True, "movement": created}, 201, rate)
+        payload: dict[str, Any] = {"ok": True, "movement": created}
+        if deduped:
+            payload["idempotent"] = True
+        if inst_list is not None:
+            payload["movements"] = inst_list
+        return json_response(payload, mv_status, rate)
 
     @router.put("/movements/{movement_id}")
     async def upsert_movement(
@@ -931,6 +2018,7 @@ def create_api_router() -> APIRouter:
             "user_id": auth.user_id,
             "space_id": d.space_id,
             "date": d.date,
+            "due_date": d.due_date,
             "type": d.type,
             "desc": d.desc,
             "amount": d.amount,
@@ -940,6 +2028,7 @@ def create_api_router() -> APIRouter:
             "status": d.status,
             "goal_id": d.goal_id,
             "source": d.source,
+            "external_ref": d.external_ref,
             "orig_currency": d.orig_currency,
             "orig_amount": d.orig_amount,
             "fx_rate": d.fx_rate,
@@ -948,6 +2037,9 @@ def create_api_router() -> APIRouter:
             "auto_reviewed": d.auto_reviewed,
         }
         saved = await store.upsert_movement(mov_payload)
+        background_tasks.add_task(
+            dispatch_webhooks, store, auth.user_id, "movement.updated", dict(saved)
+        )
         return json_response({"ok": True, "movement": saved}, 200, rate)
 
     @router.patch("/movements/{movement_id}")
@@ -980,6 +2072,9 @@ def create_api_router() -> APIRouter:
         updated = await store.update_movement(auth.user_id, clean_id, patch_data)
         if not updated:
             return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
+        background_tasks.add_task(
+            dispatch_webhooks, store, auth.user_id, "movement.updated", dict(updated)
+        )
         return json_response({"ok": True, "movement": updated}, 200, rate)
 
     @router.delete("/movements/{movement_id}")
@@ -996,6 +2091,9 @@ def create_api_router() -> APIRouter:
         deleted = await store.delete_movement(auth.user_id, clean_id)
         if not deleted:
             return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
+        background_tasks.add_task(
+            dispatch_webhooks, store, auth.user_id, "movement.deleted", {"id": clean_id}
+        )
         return json_response({"ok": True, "deleted_id": clean_id}, 200, rate)
 
     # ── Goals Routes ────────────────────────────────────────────────────────────
