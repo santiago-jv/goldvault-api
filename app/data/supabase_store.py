@@ -225,8 +225,10 @@ class SupabaseStore:
             )
             return rows[0] if rows else space
         except RuntimeError as exc:
-            if "credit_cards" in str(exc):
-                legacy_payload = {k: v for k, v in payload.items() if k != "credit_cards"}
+            if "credit_cards" in str(exc) or "cycle_start_day" in str(exc):
+                legacy_payload = {
+                    k: v for k, v in payload.items() if k not in {"credit_cards", "cycle_start_day"}
+                }
                 rows = await self._request(
                     "POST",
                     "spaces?on_conflict=user_id,id",
@@ -242,6 +244,8 @@ class SupabaseStore:
         *,
         space_id: str | None = None,
         ym: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
         external_ref: str | None = None,
@@ -257,7 +261,11 @@ class SupabaseStore:
             ]
             if space_id:
                 params.append(("space_id", f"eq.{space_id}"))
-            if ym:
+            if from_date:
+                params.append(("date", f"gte.{from_date}"))
+            if to_date:
+                params.append(("date", f"lte.{to_date}"))
+            if ym and not from_date and not to_date:
                 start_date, end_date = month_date_bounds(ym)
                 params.append(("date", f"gte.{start_date}"))
                 params.append(("date", f"lte.{end_date}"))
@@ -284,6 +292,24 @@ class SupabaseStore:
                     "GET", f"movements?{build_qs(False)}"
                 )
                 return [{**m, "payment_method": m.get("payment_method", "account")} for m in legacy]
+            raise
+
+    async def get_movement(self, user_id: str, movement_id: str) -> MovementRecord | None:
+        uid = quote(user_id, safe="")
+        mid = quote(movement_id, safe="")
+        try:
+            rows: list[MovementRecord] = await self._request(
+                "GET",
+                f"movements?user_id=eq.{uid}&id=eq.{mid}&select={_EXTENDED_MOVEMENT_COLS}&limit=1",
+            )
+            return rows[0] if rows else None
+        except RuntimeError as exc:
+            if any(k in str(exc) for k in _NEW_MOVEMENT_KEYS):
+                rows = await self._request(
+                    "GET",
+                    f"movements?user_id=eq.{uid}&id=eq.{mid}&select={_LEGACY_MOVEMENT_COLS}&limit=1",
+                )
+                return rows[0] if rows else None
             raise
 
     async def find_movement_by_idempotency(

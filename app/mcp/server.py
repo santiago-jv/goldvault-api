@@ -358,11 +358,19 @@ async def _dispatch_tool(
     if tool_name == "get_spaces":
         method, path = "GET", "/api/v1/spaces"
     elif tool_name == "get_monthly_summary":
-        q = urlencode({k: v for k, v in args.items() if k in {"ym", "space_id"} and v is not None})
+        q = urlencode(
+            {
+                k: v
+                for k, v in args.items()
+                if k in {"ym", "from", "to", "space_id"} and v is not None
+            }
+        )
         method, path = "GET", f"/api/v1/summary{f'?{q}' if q else ''}"
     elif tool_name == "list_movements":
         allowed = {
             "ym",
+            "from",
+            "to",
             "space_id",
             "type",
             "status",
@@ -439,7 +447,13 @@ async def _dispatch_tool(
     elif tool_name == "create_transfer":
         method, path, body = "POST", "/api/v1/transfers", args
     elif tool_name == "get_budgets":
-        q = urlencode({k: v for k, v in args.items() if k in {"ym", "space_id"} and v is not None})
+        q = urlencode(
+            {
+                k: v
+                for k, v in args.items()
+                if k in {"ym", "from", "to", "space_id"} and v is not None
+            }
+        )
         method, path = "GET", f"/api/v1/budgets{f'?{q}' if q else ''}"
     elif tool_name == "upsert_budget":
         method, path, body = "POST", "/api/v1/budgets", args

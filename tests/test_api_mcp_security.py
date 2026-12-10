@@ -151,6 +151,8 @@ class InMemoryGoldVaultStore:
         *,
         space_id: str | None = None,
         ym: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
         external_ref: str | None = None,
@@ -163,7 +165,11 @@ class InMemoryGoldVaultStore:
             rows = [m for m in rows if not m.get("deleted_at")]
         if space_id:
             rows = [m for m in rows if m.get("space_id") == space_id]
-        if ym:
+        if from_date:
+            rows = [m for m in rows if str(m.get("date", "")) >= from_date]
+        if to_date:
+            rows = [m for m in rows if str(m.get("date", "")) <= to_date]
+        if ym and not from_date and not to_date:
             start_d, end_d = month_date_bounds(ym)
             rows = [m for m in rows if start_d <= str(m.get("date", "")) <= end_d]
         if movement_type:
@@ -179,6 +185,16 @@ class InMemoryGoldVaultStore:
                 if str(m.get("updated_at") or m.get("created_at") or "") >= updated_since
             ]
         return rows[:limit]
+
+    async def get_movement(self, user_id: str, movement_id: str) -> MovementRecord | None:
+        return next(
+            (
+                m
+                for m in self.movements
+                if m.get("user_id") == user_id and m.get("id") == movement_id
+            ),
+            None,
+        )
 
     async def find_movement_by_idempotency(
         self,
@@ -1038,3 +1054,121 @@ async def test_rate_limit_and_jwt_api_key_lifecycle() -> None:
         assert (
             await client.get("/api/v1/spaces", headers={"Authorization": f"Bearer {secret}"})
         ).status_code == 200
+
+
+async def test_cycle_ranges_single_movement_skip_recurring_delete_budget_and_debt_summary() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        # 1. Create savings + cash accounts and credit card + loan
+        await client.post(
+            "/api/v1/accounts",
+            headers=auth,
+            json={"name": "Cajita", "type": "savings", "balance": 183159, "currency": "COP"},
+        )
+        await client.post(
+            "/api/v1/accounts",
+            headers=auth,
+            json={"name": "Bolsillo", "type": "cash", "balance": 50000, "currency": "COP"},
+        )
+        cc_res = await client.post(
+            "/api/v1/credit-cards", headers=auth, json={"name": "Nu Crédito", "limit": 3000000}
+        )
+        assert cc_res.status_code == 201
+        await client.post(
+            "/api/v1/loans", headers=auth, json={"name": "Libre Inversión", "principal": 8000000}
+        )
+
+        # 2. Record movements spanning cycle 2026-11-10 -> 2026-12-09 (plus 1 outside on 2026-12-10)
+        m1 = await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={
+                "type": "income",
+                "amount": 8000000,
+                "desc": "Salario",
+                "account": "Morse",
+                "date": "2026-11-10",
+            },
+        )
+        assert m1.status_code == 201
+
+        m2 = await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={
+                "type": "expense",
+                "amount": 300000,
+                "desc": "Compra cuotas",
+                "category": "Mercado",
+                "credit_card": "Nu Crédito",
+                "date": "2026-12-03",
+                "installments": {"count": 2, "first_due_ym": "2026-12"},
+            },
+        )
+        assert m2.status_code == 201
+        m2_id = m2.json()["movement"]["id"]
+        assert len(m2.json()["installment_plan"]) == 2
+
+        # Outside cycle (Dec 10 belongs to next cycle)
+        await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={"type": "expense", "amount": 99999, "desc": "Next cycle", "date": "2026-12-10"},
+        )
+
+        # 3. GET /movements/{id} returns single movement + full installment_plan
+        single = await client.get(f"/api/v1/movements/{m2_id}", headers=auth)
+        assert single.status_code == 200
+        assert single.json()["movement"]["id"] == m2_id
+        assert len(single.json()["installment_plan"]) == 2
+
+        # 4. GET /summary?from=2026-11-10&to=2026-12-09 captures exact 10-9 cycle + debt & savings
+        cyc_sum = (
+            await client.get("/api/v1/summary?from=2026-11-10&to=2026-12-09", headers=auth)
+        ).json()["summary"]
+        assert cyc_sum["from"] == "2026-11-10"
+        assert cyc_sum["to"] == "2026-12-09"
+        assert cyc_sum["income"] == 8000000
+        assert cyc_sum["expense"] == 150000  # Dec 10 expense excluded!
+        assert cyc_sum["debt_by_card"]["Nu Crédito"] == 300000
+        assert cyc_sum["debt_by_loan"]["Libre Inversión"] == 8000000
+        assert cyc_sum["total_debt"] == 8300000
+        assert cyc_sum["savings_balance"] == 183159
+
+        # 5. GET /movements?from=...&to=... filters exact range
+        cyc_movs = (
+            await client.get("/api/v1/movements?from=2026-11-10&to=2026-12-09", headers=auth)
+        ).json()
+        assert cyc_movs["count"] == 2
+
+        # 6. GET /loans exposes outstanding, remaining_installments, next_due
+        loans = (await client.get("/api/v1/loans", headers=auth)).json()["loans"]
+        assert loans[0]["outstanding"] == 8000000
+        assert loans[0]["remaining_installments"] == 1
+        assert loans[0]["next_due"] is not None
+
+        # 7. POST /recurring with due_date + POST /recurring/{id}/skip
+        rec = await client.post(
+            "/api/v1/recurring",
+            headers=auth,
+            json={
+                "desc": "Internet",
+                "amount": 105990,
+                "category": "Vivienda",
+                "account": "Nequi",
+                "due_date": "2026-12-15",
+            },
+        )
+        assert rec.status_code == 201
+        rec_id = rec.json()["recurring"]["id"]
+        skipped = await client.post(
+            f"/api/v1/recurring/{rec_id}/skip", headers=auth, json={"ym": "2026-12"}
+        )
+        assert skipped.status_code == 200
+        assert "2026-12" in skipped.json()["recurring"]["skipped_yms"]
+
+        # 8. DELETE /budgets/{id}
+        del_b = await client.delete("/api/v1/budgets/bdg_mercado", headers=auth)
+        assert del_b.status_code == 200
+        assert del_b.json()["deleted_category"] == "Mercado"

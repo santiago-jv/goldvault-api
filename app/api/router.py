@@ -23,6 +23,7 @@ from app.api.finance_helpers import (
     normalize_text,
     slugify_id,
 )
+from app.data.supabase_store import month_date_bounds
 from app.security.guardrails import (
     API_KEY_PATTERN,
     JWT_PATTERN,
@@ -65,6 +66,7 @@ from app.validation.schemas import (
     PayCreditCardInput,
     PayLoanInput,
     PayRecurringInput,
+    SkipRecurringInput,
     SummaryQuery,
     UpdateAccountInput,
     UpdateCreditCardInput,
@@ -727,6 +729,8 @@ def create_api_router() -> APIRouter:
             "budgets": dict(parsed.budgets),
             "rec_skipped": list(parsed.rec_skipped),
         }
+        if parsed.cycle_start_day is not None:
+            space_payload["cycle_start_day"] = parsed.cycle_start_day
         saved = await store.upsert_space(space_payload)
         return json_response({"ok": True, "space": saved}, 200, rate)
 
@@ -1471,13 +1475,17 @@ def create_api_router() -> APIRouter:
             return err or _store_unavailable(rate)
         raw_space = request.query_params.get("space_id")
         raw_ym = request.query_params.get("ym")
+        raw_from = request.query_params.get("from")
+        raw_to = request.query_params.get("to")
         if raw_space and not is_safe_id(raw_space):
             return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
         if raw_ym and not is_year_month(raw_ym):
             return json_response(
                 {"ok": False, "error": "Month must use YYYY-MM format."}, 400, rate
             )
+        has_range = bool(raw_from or raw_to)
         ym = raw_ym or current_year_month()
+        start_d, end_d = (raw_from, raw_to) if has_range else month_date_bounds(ym)
         spaces = await store.list_spaces(auth.user_id)
         space = resolve_default_space(spaces, raw_space)
         if not space:
@@ -1485,7 +1493,13 @@ def create_api_router() -> APIRouter:
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
         rows = await store.list_movements(
-            auth.user_id, space_id=space["id"], ym=ym, movement_type="expense", limit=500
+            auth.user_id,
+            space_id=space["id"],
+            ym=None if has_range else ym,
+            from_date=raw_from,
+            to_date=raw_to,
+            movement_type="expense",
+            limit=500,
         )
         spent_by_cat: dict[str, int] = {}
         for m in rows:
@@ -1506,11 +1520,20 @@ def create_api_router() -> APIRouter:
                     "spent": spent,
                     "remaining": cap_int - spent,
                     "budget_pct": round((spent / cap_int) * 100) if cap_int > 0 else None,
-                    "period": "month",
+                    "period": "cycle" if has_range else "month",
                 }
             )
         return json_response(
-            {"ok": True, "space_id": space["id"], "ym": ym, "budgets": items}, 200, rate
+            {
+                "ok": True,
+                "space_id": space["id"],
+                "ym": None if has_range else ym,
+                "from": start_d,
+                "to": end_d,
+                "budgets": items,
+            },
+            200,
+            rate,
         )
 
     @router.post("/budgets")
@@ -1617,6 +1640,49 @@ def create_api_router() -> APIRouter:
             rate,
         )
 
+    @router.delete("/budgets/{budget_id}")
+    async def delete_budget(
+        budget_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(budget_id).strip()
+        raw_space = request.query_params.get("space_id")
+        if raw_space and not is_safe_id(raw_space):
+            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, raw_space)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        budgets_map = dict(space.get("budgets") or {})
+        target_cat = next(
+            (
+                cat
+                for cat in budgets_map
+                if slugify_id("bdg", cat) == clean_id
+                or normalize_text(cat) == normalize_text(clean_id)
+            ),
+            None,
+        )
+        if target_cat is None:
+            return json_response({"ok": False, "error": "Budget not found."}, 404, rate)
+        budgets_map.pop(target_cat, None)
+        await store.upsert_space({**space, "budgets": budgets_map})
+        return json_response(
+            {
+                "ok": True,
+                "space_id": space["id"],
+                "deleted_category": target_cat,
+                "budgets": budgets_map,
+            },
+            200,
+            rate,
+        )
+
     # ── P3: Recurring Routes ────────────────────────────────────────────────────
 
     @router.get("/recurring")
@@ -1628,10 +1694,16 @@ def create_api_router() -> APIRouter:
         raw_space = request.query_params.get("space_id")
         if raw_space and not is_safe_id(raw_space):
             return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, raw_space)
+        rec_skipped = list(space.get("rec_skipped") or []) if space else []
         items = await store.list_recurring(auth.user_id, raw_space)
-        return json_response(
-            {"ok": True, "recurring": [format_recurring(it) for it in items]}, 200, rate
-        )
+        formatted = []
+        for it in items:
+            prefix = f"{it['id']}:"
+            skipped_yms = {s[len(prefix) :] for s in rec_skipped if s.startswith(prefix)}
+            formatted.append(format_recurring(it, skipped_yms=skipped_yms))
+        return json_response({"ok": True, "recurring": formatted}, 200, rate)
 
     @router.post("/recurring")
     async def create_recurring(request: Request, background_tasks: BackgroundTasks) -> Response:
@@ -1660,6 +1732,9 @@ def create_api_router() -> APIRouter:
             return json_response(
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
+        resolved_day = (
+            parsed.day if parsed.day is not None else int(str(parsed.due_date).split("-")[2])
+        )
         rec: RecurringRecord = {
             "id": generate_secure_id("rec"),
             "user_id": auth.user_id,
@@ -1669,12 +1744,65 @@ def create_api_router() -> APIRouter:
             "category": parsed.category,
             "account": parsed.account,
             "credit_card": parsed.credit_card,
-            "day": parsed.day,
+            "day": resolved_day,
             "active": parsed.active,
             "last_paid_date": None,
         }
         saved = await store.upsert_recurring(rec)
         return json_response({"ok": True, "recurring": format_recurring(saved)}, 201, rate)
+
+    @router.post("/recurring/{rec_id}/skip")
+    async def skip_recurring(
+        rec_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(rec_id)
+        if not is_safe_id(clean_id):
+            return json_response({"ok": False, "error": "Invalid recurring identifier."}, 400, rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = SkipRecurringInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        rec = await store.get_recurring(auth.user_id, clean_id)
+        if not rec:
+            return json_response({"ok": False, "error": "Recurring item not found."}, 404, rate)
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, rec.get("space_id"))
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+        rec_skipped = list(space.get("rec_skipped") or [])
+        token = f"{clean_id}:{parsed.ym}"
+        if token not in rec_skipped:
+            rec_skipped.append(token)
+            await store.upsert_space({**space, "rec_skipped": rec_skipped})
+        prefix = f"{clean_id}:"
+        skipped_yms = {s[len(prefix) :] for s in rec_skipped if s.startswith(prefix)}
+        return json_response(
+            {
+                "ok": True,
+                "recurring_id": clean_id,
+                "skipped_ym": parsed.ym,
+                "recurring": format_recurring(rec, skipped_yms=skipped_yms),
+            },
+            200,
+            rate,
+        )
 
     @router.post("/recurring/{rec_id}/pay")
     async def pay_recurring(
@@ -1884,7 +2012,9 @@ def create_api_router() -> APIRouter:
                 rate,
             )
 
+        has_range = bool(parsed.from_date or parsed.to_date)
         ym = parsed.ym or current_year_month()
+        start_d, end_d = (parsed.from_date, parsed.to_date) if has_range else month_date_bounds(ym)
         spaces = await store.list_spaces(auth.user_id)
         space = resolve_default_space(spaces, parsed.space_id)
         if not space:
@@ -1892,12 +2022,25 @@ def create_api_router() -> APIRouter:
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
 
-        rows = await store.list_movements(auth.user_id, space_id=space["id"], ym=ym, limit=500)
+        rows, stored_accounts, stored_cards, stored_loans = await asyncio.gather(
+            store.list_movements(
+                auth.user_id,
+                space_id=space["id"],
+                ym=None if has_range else ym,
+                from_date=parsed.from_date,
+                to_date=parsed.to_date,
+                limit=500,
+            ),
+            store.list_accounts(auth.user_id, space["id"]),
+            store.list_credit_cards(auth.user_id, space["id"]),
+            store.list_loans(auth.user_id, space["id"]),
+        )
         active = [m for m in rows if m.get("status") != "cancelled" and not m.get("deleted_at")]
 
         income = 0
         expense = 0
         saving = 0
+        debt_payments = 0
         pending_count = 0
         pending_total = 0
         by_cat_map: dict[str, int] = {}
@@ -1915,9 +2058,10 @@ def create_api_router() -> APIRouter:
                 expense += amt
                 cat = m.get("category") or "Otros"
                 by_cat_map[cat] = by_cat_map.get(cat, 0) + amt
+            elif mtype in {"card_payment", "loan_payment"}:
+                debt_payments += amt
+                continue
             else:
-                # Accounting rules: transfer, adjustment, card_payment, loan_payment
-                # never inflate monthly income or expense totals.
                 continue
 
             if mtype in {"expense", "saving"}:
@@ -1945,21 +2089,49 @@ def create_api_router() -> APIRouter:
                 }
             )
 
+        debt_by_card = {
+            c["name"]: round(float(c.get("current_balance", 0)), 2)
+            for c in stored_cards
+            if float(c.get("current_balance", 0)) > 0
+        }
+        debt_by_loan = {
+            ln["name"]: round(float(ln.get("balance", 0)), 2)
+            for ln in stored_loans
+            if float(ln.get("balance", 0)) > 0
+        }
+        total_debt = round(sum(debt_by_card.values()) + sum(debt_by_loan.values()), 2)
+        savings_balance = round(
+            sum(float(a.get("balance", 0)) for a in stored_accounts if a.get("type") == "savings"),
+            2,
+        )
+        total_liquid_balance = round(sum(float(a.get("balance", 0)) for a in stored_accounts), 2)
+        committed = expense + saving + debt_payments
+
         summary = {
-            "ym": ym,
+            "ym": None if has_range else ym,
+            "from": start_d,
+            "to": end_d,
             "space_id": space["id"],
             "space_name": space["name"],
             "currency": "COP",
             "income": income,
             "expense": expense,
             "saving": saving,
+            "debt_payments": debt_payments,
+            "committed": committed,
             "available": income - expense - saving,
+            "free_cash": income - committed,
             "movement_count": len(active),
             "pending_count": pending_count,
             "pending_total": pending_total,
             "by_category": by_category,
             "by_account": by_account,
             "by_credit_card": by_credit_card,
+            "debt_by_card": debt_by_card,
+            "debt_by_loan": debt_by_loan,
+            "total_debt": total_debt,
+            "savings_balance": savings_balance,
+            "total_liquid_balance": total_liquid_balance,
         }
         return json_response({"ok": True, "summary": summary}, 200, rate)
 
@@ -1987,7 +2159,9 @@ def create_api_router() -> APIRouter:
         rows = await store.list_movements(
             auth.user_id,
             space_id=filters.space_id,
-            ym=filters.ym,
+            ym=None if (filters.from_date or filters.to_date) else filters.ym,
+            from_date=filters.from_date,
+            to_date=filters.to_date,
             movement_type=filters.type,
             status=filters.status,
             external_ref=filters.external_ref,
@@ -2109,7 +2283,59 @@ def create_api_router() -> APIRouter:
             payload["idempotent"] = True
         if inst_list is not None:
             payload["movements"] = inst_list
+            payload["installment_plan"] = [
+                {
+                    "movement_id": m["id"],
+                    "installment": (m.get("installments") or {}).get("index"),
+                    "due_date": m.get("due_date"),
+                    "amount": m.get("amount"),
+                    "status": m.get("status"),
+                }
+                for m in inst_list
+            ]
         return json_response(payload, mv_status, rate)
+
+    @router.get("/movements/{movement_id}")
+    async def get_movement(
+        movement_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks)
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(movement_id)
+        if not is_safe_id(clean_id):
+            return json_response({"ok": False, "error": "Invalid movement identifier."}, 400, rate)
+        mv = await store.get_movement(auth.user_id, clean_id)
+        if not mv:
+            return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
+        payload: dict[str, Any] = {"ok": True, "movement": mv}
+        inst = mv.get("installments")
+        if isinstance(inst, dict) and inst.get("group_id"):
+            group_id = inst["group_id"]
+            all_movs = await store.list_movements(
+                auth.user_id, space_id=mv.get("space_id"), limit=500
+            )
+            siblings = sorted(
+                [
+                    m
+                    for m in all_movs
+                    if isinstance(m.get("installments"), dict)
+                    and (m.get("installments") or {}).get("group_id") == group_id
+                ],
+                key=lambda m: int((m.get("installments") or {}).get("index") or 0),
+            )
+            payload["installment_plan"] = [
+                {
+                    "movement_id": m["id"],
+                    "installment": (m.get("installments") or {}).get("index"),
+                    "due_date": m.get("due_date"),
+                    "amount": m.get("amount"),
+                    "status": m.get("status"),
+                }
+                for m in siblings
+            ]
+        return json_response(payload, 200, rate)
 
     @router.put("/movements/{movement_id}")
     async def upsert_movement(

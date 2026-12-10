@@ -26,14 +26,14 @@ MovementType = Literal[
 ]
 MovementStatus = Literal["paid", "pending", "planned", "cancelled"]
 PaymentMethod = Literal["account", "credit_card"]
-AccountType = Literal["bank", "savings", "wallet"]
+AccountType = Literal["bank", "savings", "wallet", "cash"]
 CurrencyCode = Literal["COP", "USD"]
 BudgetPeriod = Literal["cycle", "month"]
 WebhookEvent = Literal["movement.created", "movement.updated", "movement.deleted"]
 
 
 class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, populate_by_name=True)
 
 
 def is_safe_id(value: str) -> bool:
@@ -115,6 +115,8 @@ class UpdateMovementInput(StrictModel):
 
 class ListMovementsQuery(StrictModel):
     ym: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
+    from_date: str | None = Field(default=None, alias="from", pattern=ISO_DATE_RE.pattern)
+    to_date: str | None = Field(default=None, alias="to", pattern=ISO_DATE_RE.pattern)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     type: MovementType | None = None
     status: MovementStatus | None = None
@@ -129,6 +131,8 @@ class ListMovementsQuery(StrictModel):
 
 class SummaryQuery(StrictModel):
     ym: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
+    from_date: str | None = Field(default=None, alias="from", pattern=ISO_DATE_RE.pattern)
+    to_date: str | None = Field(default=None, alias="to", pattern=ISO_DATE_RE.pattern)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
 
 
@@ -158,6 +162,7 @@ class UpsertSpaceInput(StrictModel):
     frequents: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
     budgets: dict[str, int] = Field(default_factory=dict)
     rec_skipped: list[str] = Field(default_factory=list, max_length=200)
+    cycle_start_day: int | None = Field(default=None, ge=1, le=28)
 
 
 class UpsertMovementInput(StrictModel):
@@ -336,6 +341,7 @@ class UpsertBudgetInput(StrictModel):
     amount: int = Field(ge=0, le=100_000_000_000)
     currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
     period: BudgetPeriod = "month"
+    ym: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
 
 
 class PatchBudgetInput(StrictModel):
@@ -350,8 +356,19 @@ class CreateRecurringInput(StrictModel):
     category: str = Field(min_length=1, max_length=80)
     account: str | None = Field(default=None, max_length=80)
     credit_card: str | None = Field(default=None, max_length=80)
-    day: int = Field(ge=1, le=31)
+    day: int | None = Field(default=None, ge=1, le=31)
+    due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     active: bool = True
+
+    @model_validator(mode="after")
+    def require_day_or_due_date(self) -> CreateRecurringInput:
+        if self.day is None and self.due_date is None:
+            raise ValueError("Either day or due_date is required")
+        return self
+
+
+class SkipRecurringInput(StrictModel):
+    ym: str = Field(pattern=YEAR_MONTH_RE.pattern)
 
 
 class PayRecurringInput(StrictModel):

@@ -14,7 +14,7 @@ MovementType = Literal[
 ]
 MovementStatus = Literal["paid", "pending", "planned", "cancelled"]
 PaymentMethod = Literal["account", "credit_card"]
-AccountType = Literal["bank", "savings", "wallet"]
+AccountType = Literal["bank", "savings", "wallet", "cash"]
 ApiScope = Literal["read", "write"]
 
 
@@ -66,6 +66,7 @@ class SpaceRecord(TypedDict, total=False):
     frequents: list[dict[str, Any]]
     budgets: dict[str, int]
     rec_skipped: list[str]
+    cycle_start_day: int | None
     updated_at: str
 
 
@@ -223,6 +224,8 @@ class GoldVaultStore(Protocol):
         *,
         space_id: str | None = None,
         ym: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
         external_ref: str | None = None,
@@ -230,6 +233,7 @@ class GoldVaultStore(Protocol):
         include_deleted: bool = False,
         limit: int = 200,
     ) -> list[MovementRecord]: ...
+    async def get_movement(self, user_id: str, movement_id: str) -> MovementRecord | None: ...
     async def find_movement_by_idempotency(
         self,
         user_id: str,

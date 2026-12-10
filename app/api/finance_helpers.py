@@ -45,13 +45,22 @@ def add_months_ym(ym: str, months: int, day: int = 1) -> str:
     return add_months_date(f"{ym}-{day:02d}", months, preferred_day=day)
 
 
-def compute_next_recurring_due_date(day: int, last_paid_date: str | None) -> str:
+def compute_next_recurring_due_date(
+    day: int,
+    last_paid_date: str | None,
+    skipped_yms: set[str] | None = None,
+) -> str:
     now = datetime.now(UTC)
     max_this = calendar.monthrange(now.year, now.month)[1]
-    this_due = f"{now.year:04d}-{now.month:02d}-{min(day, max_this):02d}"
-    if last_paid_date and last_paid_date[:7] >= f"{now.year:04d}-{now.month:02d}":
-        return add_months_date(this_due, 1, preferred_day=day)
-    return this_due
+    candidate = f"{now.year:04d}-{now.month:02d}-{min(day, max_this):02d}"
+    skipped = skipped_yms or set()
+    for _ in range(24):
+        cand_ym = candidate[:7]
+        already_paid = bool(last_paid_date and last_paid_date[:7] >= cand_ym)
+        if not already_paid and cand_ym not in skipped:
+            return candidate
+        candidate = add_months_date(candidate, 1, preferred_day=day)
+    return candidate
 
 
 def build_loan_schedule(loan: LoanRecord) -> list[dict[str, Any]]:
@@ -92,6 +101,7 @@ def enrich_loan(loan: LoanRecord) -> dict[str, Any]:
     paid_count = int(loan.get("paid_count", 0))
     term = int(loan.get("term_months", 1))
     balance = float(loan.get("balance", 0))
+    remaining_installments = max(0, term - paid_count) if balance > 0 else 0
     next_due: str | None = None
     if balance > 0 and paid_count < term:
         next_due = add_months_date(
@@ -105,11 +115,14 @@ def enrich_loan(loan: LoanRecord) -> dict[str, Any]:
         "name": loan["name"],
         "principal": float(loan.get("principal", 0)),
         "balance": balance,
+        "outstanding": balance,
         "currency": loan.get("currency", "COP"),
         "annual_rate": loan.get("annual_rate"),
         "cuota": float(loan.get("cuota", 0)),
         "next_due_date": next_due,
+        "next_due": next_due,
         "paid_count": paid_count,
+        "remaining_installments": remaining_installments,
         "term_months": term,
         "payment_day": int(loan.get("payment_day", 1)),
         "account": loan.get("account"),
@@ -213,7 +226,10 @@ def format_credit_card(rec: CreditCardRecord) -> dict[str, Any]:
     }
 
 
-def format_recurring(rec: RecurringRecord) -> dict[str, Any]:
+def format_recurring(rec: RecurringRecord, skipped_yms: set[str] | None = None) -> dict[str, Any]:
+    next_due = compute_next_recurring_due_date(
+        int(rec.get("day", 1)), rec.get("last_paid_date"), skipped_yms=skipped_yms
+    )
     return {
         "id": rec["id"],
         "space_id": rec.get("space_id"),
@@ -225,9 +241,8 @@ def format_recurring(rec: RecurringRecord) -> dict[str, Any]:
         "day": int(rec.get("day", 1)),
         "active": bool(rec.get("active", True)),
         "last_paid_date": rec.get("last_paid_date"),
-        "next_due_date": compute_next_recurring_due_date(
-            int(rec.get("day", 1)), rec.get("last_paid_date")
-        ),
+        "next_due_date": next_due,
+        "skipped_yms": sorted(skipped_yms) if skipped_yms else [],
     }
 
 
