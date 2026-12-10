@@ -204,6 +204,15 @@ class CreateApiKeyInput(StrictModel):
 # ── P1: Accounts & Balances ──────────────────────────────────────────────────
 
 
+class CreateAccountInput(StrictModel):
+    name: str = Field(min_length=1, max_length=80)
+    type: AccountType = "bank"
+    currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
+    balance: float = Field(default=0.0, ge=-100_000_000_000, le=100_000_000_000)
+    balance_as_of: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+
+
 class UpdateAccountInput(StrictModel):
     balance: float = Field(ge=-100_000_000_000, le=100_000_000_000)
     balance_as_of: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
@@ -269,14 +278,36 @@ class CreateLoanInput(StrictModel):
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     name: str = Field(min_length=1, max_length=120)
     principal: float = Field(gt=0, le=100_000_000_000)
+    balance: float | None = Field(default=None, ge=0, le=100_000_000_000)
     currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
     annual_rate: float | None = Field(default=None, ge=0, le=200)
-    term_months: int = Field(ge=1, le=480)
-    cuota: float = Field(gt=0, le=100_000_000_000)
-    first_due_date: str = Field(pattern=ISO_DATE_RE.pattern)
-    payment_day: int = Field(ge=1, le=31)
-    account: str = Field(min_length=1, max_length=80)
+    term_months: int | None = Field(default=None, ge=1, le=480)
+    cuota: float | None = Field(default=None, gt=0, le=100_000_000_000)
+    first_due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    payment_day: int | None = Field(default=None, ge=1, le=31)
+    account: str | None = Field(default=None, min_length=1, max_length=80)
+    paid_count: int = Field(default=0, ge=0, le=480)
     notes: str | None = Field(default=None, max_length=300)
+
+
+class UpdateLoanInput(StrictModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    principal: float | None = Field(default=None, gt=0, le=100_000_000_000)
+    balance: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    annual_rate: float | None = Field(default=None, ge=0, le=200)
+    term_months: int | None = Field(default=None, ge=1, le=480)
+    cuota: float | None = Field(default=None, gt=0, le=100_000_000_000)
+    first_due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    payment_day: int | None = Field(default=None, ge=1, le=31)
+    account: str | None = Field(default=None, min_length=1, max_length=80)
+    paid_count: int | None = Field(default=None, ge=0, le=480)
+    notes: str | None = Field(default=None, max_length=300)
+
+    @model_validator(mode="after")
+    def require_any_field(self) -> UpdateLoanInput:
+        if not self.model_fields_set:
+            raise ValueError("At least one updatable loan field is required")
+        return self
 
 
 class PayLoanInput(StrictModel):

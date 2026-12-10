@@ -50,6 +50,7 @@ from app.types import (
 from app.validation.schemas import (
     AccountAdjustmentInput,
     BatchMovementsInput,
+    CreateAccountInput,
     CreateApiKeyInput,
     CreateCreditCardInput,
     CreateFxRateInput,
@@ -67,6 +68,7 @@ from app.validation.schemas import (
     SummaryQuery,
     UpdateAccountInput,
     UpdateCreditCardInput,
+    UpdateLoanInput,
     UpdateMovementInput,
     UpsertBudgetInput,
     UpsertGoalInput,
@@ -749,6 +751,58 @@ def create_api_router() -> APIRouter:
         merged = merge_space_accounts(space, stored, auth.user_id)
         return json_response({"ok": True, "space_id": space["id"], "accounts": merged}, 200, rate)
 
+    @router.post("/accounts")
+    async def create_account(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = CreateAccountInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, parsed.space_id)
+        if not space:
+            return json_response(
+                {"ok": False, "error": "Space not found for this user."}, 404, rate
+            )
+
+        acct_name = parsed.name.strip()
+        existing_names = list(space.get("accounts") or [])
+        already_exists = any(normalize_text(a) == normalize_text(acct_name) for a in existing_names)
+        if not already_exists:
+            existing_names.append(acct_name)
+            await store.upsert_space({**space, "accounts": existing_names})
+
+        acct_rec: AccountRecord = {
+            "id": slugify_id("acc", acct_name),
+            "user_id": auth.user_id,
+            "space_id": space["id"],
+            "name": acct_name,
+            "type": parsed.type,
+            "currency": parsed.currency,
+            "balance": round(parsed.balance, 2),
+            "balance_as_of": parsed.balance_as_of or current_iso_date(),
+        }
+        saved = await store.upsert_account(acct_rec)
+        return json_response(
+            {"ok": True, "space_id": space["id"], "account": format_account(saved)},
+            200 if already_exists else 201,
+            rate,
+        )
+
     @router.patch("/accounts/{account_id}")
     async def update_account(
         account_id: str, request: Request, background_tasks: BackgroundTasks
@@ -1151,25 +1205,95 @@ def create_api_router() -> APIRouter:
             return json_response(
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
+        today = current_iso_date()
+        first_due = parsed.first_due_date or today
+        pay_day = parsed.payment_day or int(first_due.split("-")[2])
+        term = parsed.term_months or 1
+        effective_balance = (
+            round(parsed.balance, 2) if parsed.balance is not None else round(parsed.principal, 2)
+        )
+        effective_cuota = (
+            round(parsed.cuota, 2)
+            if parsed.cuota is not None
+            else round(effective_balance / term, 2)
+        )
+        space_accounts = space.get("accounts") or []
+        effective_account = parsed.account or (space_accounts[0] if space_accounts else "Efectivo")
+
         loan_rec: LoanRecord = {
             "id": generate_secure_id("loan"),
             "user_id": auth.user_id,
             "space_id": space["id"],
             "name": parsed.name,
             "principal": parsed.principal,
-            "balance": parsed.principal,
+            "balance": effective_balance,
             "currency": parsed.currency,
             "annual_rate": parsed.annual_rate,
-            "term_months": parsed.term_months,
-            "cuota": parsed.cuota,
-            "first_due_date": parsed.first_due_date,
-            "payment_day": parsed.payment_day,
-            "account": parsed.account,
-            "paid_count": 0,
+            "term_months": term,
+            "cuota": effective_cuota,
+            "first_due_date": first_due,
+            "payment_day": pay_day,
+            "account": effective_account,
+            "paid_count": parsed.paid_count,
             "notes": parsed.notes,
         }
         saved = await store.upsert_loan(loan_rec)
         return json_response({"ok": True, "loan": enrich_loan(saved)}, 201, rate)
+
+    @router.patch("/loans/{loan_id}")
+    async def update_loan(
+        loan_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(loan_id)
+        if not is_safe_id(clean_id):
+            return json_response({"ok": False, "error": "Invalid loan identifier."}, 400, rate)
+        ok, body, status, msg = await read_bounded_json_body(request)
+        if not ok:
+            return json_response({"ok": False, "error": msg}, status, rate)
+        try:
+            parsed = UpdateLoanInput.model_validate(body)
+        except ValidationError as exc:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": "Validation failed",
+                    "details": format_validation_errors(exc),
+                },
+                400,
+                rate,
+            )
+        existing = await store.get_loan(auth.user_id, clean_id)
+        if not existing:
+            return json_response({"ok": False, "error": "Loan not found."}, 404, rate)
+        updated: LoanRecord = {**existing}
+        if parsed.name is not None:
+            updated["name"] = parsed.name
+        if parsed.principal is not None:
+            updated["principal"] = parsed.principal
+        if parsed.balance is not None:
+            updated["balance"] = parsed.balance
+        if parsed.annual_rate is not None:
+            updated["annual_rate"] = parsed.annual_rate
+        if parsed.term_months is not None:
+            updated["term_months"] = parsed.term_months
+        if parsed.cuota is not None:
+            updated["cuota"] = parsed.cuota
+        if parsed.first_due_date is not None:
+            updated["first_due_date"] = parsed.first_due_date
+        if parsed.payment_day is not None:
+            updated["payment_day"] = parsed.payment_day
+        if parsed.account is not None:
+            updated["account"] = parsed.account
+        if parsed.paid_count is not None:
+            updated["paid_count"] = parsed.paid_count
+        if parsed.notes is not None:
+            updated["notes"] = parsed.notes
+        saved = await store.upsert_loan(updated)
+        return json_response({"ok": True, "loan": enrich_loan(saved)}, 200, rate)
 
     @router.get("/loans/{loan_id}/schedule")
     async def loan_schedule(

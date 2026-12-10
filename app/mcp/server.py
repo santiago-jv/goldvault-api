@@ -16,8 +16,10 @@ from app.security.guardrails import (
 )
 from app.types import GoldVaultStore
 from app.validation.schemas import (
+    CreateAccountInput,
     CreateCreditCardInput,
     CreateGoalInput,
+    CreateLoanInput,
     CreateMovementInput,
     CreateTransferInput,
     ListMovementsQuery,
@@ -40,11 +42,13 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "delete_goal",
     # New P1-P3 MCP tools
     "get_accounts",
+    "create_account",
     "update_account_balance",
     "adjust_account",
     "list_credit_cards",
     "pay_credit_card",
     "list_loans",
+    "create_loan",
     "pay_loan",
     "create_transfer",
     "get_budgets",
@@ -178,6 +182,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "create_account",
+            "title": "Create Account",
+            "description": "Creates a new bank, savings (e.g. Cajita), or wallet account with optional initial balance and currency.",
+            "inputSchema": CreateAccountInput.model_json_schema(),
+        },
+        {
             "name": "update_account_balance",
             "title": "Update Account Balance",
             "description": "Sets the real balance and balance_as_of date for an account by ID or name.",
@@ -246,6 +256,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {"space_id": {"type": "string"}},
                 "additionalProperties": False,
             },
+        },
+        {
+            "name": "create_loan",
+            "title": "Create Loan",
+            "description": "Creates a loan (only name and principal are required; cuota, term_months, first_due_date, payment_day, and account are optional).",
+            "inputSchema": CreateLoanInput.model_json_schema(),
         },
         {
             "name": "pay_loan",
@@ -384,6 +400,8 @@ async def _dispatch_tool(
         space_id = args.get("space_id")
         suffix = f"?space_id={quote(str(space_id), safe='')}" if space_id else ""
         method, path = "GET", f"/api/v1/accounts{suffix}"
+    elif tool_name == "create_account":
+        method, path, body = "POST", "/api/v1/accounts", args
     elif tool_name == "update_account_balance":
         acc_id = str(args.get("id", ""))
         patch = {k: v for k, v in args.items() if k != "id"}
@@ -412,6 +430,8 @@ async def _dispatch_tool(
         space_id = args.get("space_id")
         suffix = f"?space_id={quote(str(space_id), safe='')}" if space_id else ""
         method, path = "GET", f"/api/v1/loans{suffix}"
+    elif tool_name == "create_loan":
+        method, path, body = "POST", "/api/v1/loans", args
     elif tool_name == "pay_loan":
         loan_id = str(args.get("id", ""))
         payload = {k: v for k, v in args.items() if k != "id"}

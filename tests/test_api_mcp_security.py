@@ -544,7 +544,7 @@ async def test_public_docs_and_health_with_owasp_headers() -> None:
         assert health["ok"] is True
         assert health["runtime"] == "python-fastapi"
         assert health["auth"] == "api-key"
-        assert len(health["mcp_tools"]) == 23
+        assert len(health["mcp_tools"]) == 25
 
 
 async def test_blocks_unauthenticated_and_invalid_api_keys() -> None:
@@ -626,7 +626,18 @@ async def test_p1_account_balances_adjustments_and_transfers_do_not_inflate_summ
     store = create_seeded_store()
     auth = {"Authorization": f"Bearer {KEY_USER_A}"}
     async with make_client(store) as client:
+        # Create a new savings account ("Cajita") directly via POST /accounts
+        cajita = await client.post(
+            "/api/v1/accounts",
+            headers=auth,
+            json={"name": "Cajita", "type": "savings", "balance": 183159, "currency": "COP"},
+        )
+        assert cajita.status_code == 201
+        assert cajita.json()["account"]["balance"] == 183159
+        assert cajita.json()["account"]["type"] == "savings"
+
         accts = (await client.get("/api/v1/accounts", headers=auth)).json()["accounts"]
+        assert any(a["name"] == "Cajita" and a["balance"] == 183159 for a in accts)
         morse = next(a for a in accts if a["name"] == "Morse")
         nu = next(a for a in accts if a["name"] == "Nu Bank")
 
@@ -846,6 +857,22 @@ async def test_p2_loans_schedule_and_payments() -> None:
         assert extra.json()["loan"]["balance"] == 700000
         assert extra.json()["loan"]["paid_count"] == 1
 
+        # Minimal loan creation (only name + principal) + PATCH later
+        min_loan = await client.post(
+            "/api/v1/loans",
+            headers=auth,
+            json={"name": "Saldo Moto", "principal": 850000},
+        )
+        assert min_loan.status_code == 201
+        min_id = min_loan.json()["loan"]["id"]
+        patched_loan = await client.patch(
+            f"/api/v1/loans/{min_id}",
+            headers=auth,
+            json={"term_months": 4, "cuota": 212500, "payment_day": 10},
+        )
+        assert patched_loan.status_code == 200
+        assert patched_loan.json()["loan"]["term_months"] == 4
+
         summary = (await client.get("/api/v1/summary?ym=2026-12", headers=auth)).json()["summary"]
         assert summary["expense"] == 0
 
@@ -953,14 +980,16 @@ async def test_mcp_exposes_all_23_tools_and_dispatches_new_tools() -> None:
         )
         assert listed.status_code == 200
         names = {t["name"] for t in listed.json()["result"]["tools"]}
-        assert len(names) == 23
+        assert len(names) == 25
         for expected in (
             "get_accounts",
+            "create_account",
             "update_account_balance",
             "adjust_account",
             "list_credit_cards",
             "pay_credit_card",
             "list_loans",
+            "create_loan",
             "pay_loan",
             "create_transfer",
             "get_budgets",
