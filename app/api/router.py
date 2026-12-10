@@ -1209,20 +1209,14 @@ def create_api_router() -> APIRouter:
             return json_response(
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
-        today = current_iso_date()
-        first_due = parsed.first_due_date or today
-        pay_day = parsed.payment_day or int(first_due.split("-")[2])
-        term = parsed.term_months or 1
         effective_balance = (
             round(parsed.balance, 2) if parsed.balance is not None else round(parsed.principal, 2)
         )
-        effective_cuota = (
-            round(parsed.cuota, 2)
-            if parsed.cuota is not None
-            else round(effective_balance / term, 2)
+        effective_rate = (
+            parsed.annual_rate
+            if parsed.annual_rate is not None
+            else (parsed.interest_rate if parsed.interest_rate is not None else parsed.rate)
         )
-        space_accounts = space.get("accounts") or []
-        effective_account = parsed.account or (space_accounts[0] if space_accounts else "Efectivo")
 
         loan_rec: LoanRecord = {
             "id": generate_secure_id("loan"),
@@ -1232,12 +1226,12 @@ def create_api_router() -> APIRouter:
             "principal": parsed.principal,
             "balance": effective_balance,
             "currency": parsed.currency,
-            "annual_rate": parsed.annual_rate,
-            "term_months": term,
-            "cuota": effective_cuota,
-            "first_due_date": first_due,
-            "payment_day": pay_day,
-            "account": effective_account,
+            "annual_rate": effective_rate,
+            "term_months": parsed.term_months,
+            "cuota": round(parsed.cuota, 2) if parsed.cuota is not None else None,
+            "first_due_date": parsed.first_due_date,
+            "payment_day": parsed.payment_day,
+            "account": parsed.account,
             "paid_count": parsed.paid_count,
             "notes": parsed.notes,
         }
@@ -1274,30 +1268,51 @@ def create_api_router() -> APIRouter:
         if not existing:
             return json_response({"ok": False, "error": "Loan not found."}, 404, rate)
         updated: LoanRecord = {**existing}
-        if parsed.name is not None:
+        fields = parsed.model_fields_set
+        if "name" in fields and parsed.name is not None:
             updated["name"] = parsed.name
-        if parsed.principal is not None:
+        if "principal" in fields and parsed.principal is not None:
             updated["principal"] = parsed.principal
-        if parsed.balance is not None:
+        if "balance" in fields and parsed.balance is not None:
             updated["balance"] = parsed.balance
-        if parsed.annual_rate is not None:
+        if "annual_rate" in fields:
             updated["annual_rate"] = parsed.annual_rate
-        if parsed.term_months is not None:
+        elif "interest_rate" in fields:
+            updated["annual_rate"] = parsed.interest_rate
+        elif "rate" in fields:
+            updated["annual_rate"] = parsed.rate
+        if "term_months" in fields:
             updated["term_months"] = parsed.term_months
-        if parsed.cuota is not None:
+        if "cuota" in fields:
             updated["cuota"] = parsed.cuota
-        if parsed.first_due_date is not None:
+        if "first_due_date" in fields:
             updated["first_due_date"] = parsed.first_due_date
-        if parsed.payment_day is not None:
+        if "payment_day" in fields:
             updated["payment_day"] = parsed.payment_day
-        if parsed.account is not None:
+        if "account" in fields:
             updated["account"] = parsed.account
-        if parsed.paid_count is not None:
+        if "paid_count" in fields and parsed.paid_count is not None:
             updated["paid_count"] = parsed.paid_count
-        if parsed.notes is not None:
+        if "notes" in fields:
             updated["notes"] = parsed.notes
         saved = await store.upsert_loan(updated)
         return json_response({"ok": True, "loan": enrich_loan(saved)}, 200, rate)
+
+    @router.delete("/loans/{loan_id}")
+    async def delete_loan(
+        loan_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(loan_id)
+        if not is_safe_id(clean_id):
+            return json_response({"ok": False, "error": "Invalid loan identifier."}, 400, rate)
+        deleted = await store.delete_loan(auth.user_id, clean_id)
+        if not deleted:
+            return json_response({"ok": False, "error": "Loan not found."}, 404, rate)
+        return json_response({"ok": True, "deleted_id": clean_id}, 200, rate)
 
     @router.get("/loans/{loan_id}/schedule")
     async def loan_schedule(
@@ -1803,6 +1818,22 @@ def create_api_router() -> APIRouter:
             200,
             rate,
         )
+
+    @router.delete("/recurring/{rec_id}")
+    async def delete_recurring(
+        rec_id: str, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        rate = _get_rate(request)
+        auth, store, err = await _auth(request, background_tasks, required_scope="write")
+        if err or not auth or not store:
+            return err or _store_unavailable(rate)
+        clean_id = unquote(rec_id)
+        if not is_safe_id(clean_id):
+            return json_response({"ok": False, "error": "Invalid recurring identifier."}, 400, rate)
+        deleted = await store.delete_recurring(auth.user_id, clean_id)
+        if not deleted:
+            return json_response({"ok": False, "error": "Recurring item not found."}, 404, rate)
+        return json_response({"ok": True, "deleted_id": clean_id}, 200, rate)
 
     @router.post("/recurring/{rec_id}/pay")
     async def pay_recurring(

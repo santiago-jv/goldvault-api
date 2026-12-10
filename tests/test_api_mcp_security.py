@@ -349,6 +349,15 @@ class InMemoryGoldVaultStore:
         self.loans.append(loan)
         return loan
 
+    async def delete_loan(self, user_id: str, loan_id: str) -> bool:
+        before = len(self.loans)
+        self.loans = [
+            ln
+            for ln in self.loans
+            if not (ln.get("user_id") == user_id and ln.get("id") == loan_id)
+        ]
+        return len(self.loans) < before
+
     async def list_recurring(
         self, user_id: str, space_id: str | None = None
     ) -> list[RecurringRecord]:
@@ -372,6 +381,13 @@ class InMemoryGoldVaultStore:
         ]
         self.recurring.append(item)
         return item
+
+    async def delete_recurring(self, user_id: str, rec_id: str) -> bool:
+        before = len(self.recurring)
+        self.recurring = [
+            r for r in self.recurring if not (r.get("user_id") == user_id and r.get("id") == rec_id)
+        ]
+        return len(self.recurring) < before
 
     async def get_fx_rate(
         self, user_id: str, rate_date: str, base: str, quote_ccy: str
@@ -560,7 +576,7 @@ async def test_public_docs_and_health_with_owasp_headers() -> None:
         assert health["ok"] is True
         assert health["runtime"] == "python-fastapi"
         assert health["auth"] == "api-key"
-        assert len(health["mcp_tools"]) == 25
+        assert len(health["mcp_tools"]) == 27
 
 
 async def test_blocks_unauthenticated_and_invalid_api_keys() -> None:
@@ -996,7 +1012,7 @@ async def test_mcp_exposes_all_23_tools_and_dispatches_new_tools() -> None:
         )
         assert listed.status_code == 200
         names = {t["name"] for t in listed.json()["result"]["tools"]}
-        assert len(names) == 25
+        assert len(names) == 27
         for expected in (
             "get_accounts",
             "create_account",
@@ -1142,13 +1158,41 @@ async def test_cycle_ranges_single_movement_skip_recurring_delete_budget_and_deb
         ).json()
         assert cyc_movs["count"] == 2
 
-        # 6. GET /loans exposes outstanding, remaining_installments, next_due
+        # 6. GET /loans exposes outstanding, nullable fields (never invented), EA rate & DELETE /loans
         loans = (await client.get("/api/v1/loans", headers=auth)).json()["loans"]
         assert loans[0]["outstanding"] == 8000000
-        assert loans[0]["remaining_installments"] == 1
-        assert loans[0]["next_due"] is not None
+        assert loans[0]["first_due_date"] is None
+        assert loans[0]["payment_day"] is None
+        assert loans[0]["account"] is None
 
-        # 7. POST /recurring with due_date + POST /recurring/{id}/skip
+        # Set EA rate + clear fields back to null via PATCH /loans/{id}
+        lid = loans[0]["id"]
+        upd_ln = await client.patch(
+            f"/api/v1/loans/{lid}",
+            headers=auth,
+            json={
+                "rate": 28.5,
+                "term_months": 12,
+                "cuota": 1036514,
+                "payment_day": None,
+                "account": None,
+                "first_due_date": None,
+            },
+        )
+        assert upd_ln.status_code == 200
+        assert upd_ln.json()["loan"]["annual_rate"] == 28.5
+        assert upd_ln.json()["loan"]["monthly_rate_pct"] > 2.0
+        assert upd_ln.json()["loan"]["payment_day"] is None
+
+        sched = (await client.get(f"/api/v1/loans/{lid}/schedule", headers=auth)).json()["schedule"]
+        assert len(sched) == 12
+        assert sched[0]["interest"] > 0
+
+        del_ln = await client.delete(f"/api/v1/loans/{lid}", headers=auth)
+        assert del_ln.status_code == 200
+        assert del_ln.json()["deleted_id"] == lid
+
+        # 7. POST /recurring with due_date + skip + DELETE /recurring/{id}
         rec = await client.post(
             "/api/v1/recurring",
             headers=auth,
@@ -1167,6 +1211,9 @@ async def test_cycle_ranges_single_movement_skip_recurring_delete_budget_and_deb
         )
         assert skipped.status_code == 200
         assert "2026-12" in skipped.json()["recurring"]["skipped_yms"]
+        del_rec = await client.delete(f"/api/v1/recurring/{rec_id}", headers=auth)
+        assert del_rec.status_code == 200
+        assert del_rec.json()["deleted_id"] == rec_id
 
         # 8. DELETE /budgets/{id}
         del_b = await client.delete("/api/v1/budgets/bdg_mercado", headers=auth)

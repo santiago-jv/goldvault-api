@@ -552,6 +552,14 @@ class SupabaseStore:
         )
         return rows[0] if rows else loan
 
+    async def delete_loan(self, user_id: str, loan_id: str) -> bool:
+        rows: list[dict[str, str]] = await self._request(
+            "DELETE",
+            f"loans?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(loan_id, safe='')}&select=id",
+            extra_headers={"Prefer": "return=representation"},
+        )
+        return len(rows) > 0
+
     # ── P3: Recurring ────────────────────────────────────────────────────────
 
     async def list_recurring(
@@ -580,6 +588,14 @@ class SupabaseStore:
             json_body={**item, "updated_at": _now_iso()},
         )
         return rows[0] if rows else item
+
+    async def delete_recurring(self, user_id: str, rec_id: str) -> bool:
+        rows: list[dict[str, str]] = await self._request(
+            "DELETE",
+            f"recurring_items?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(rec_id, safe='')}&select=id",
+            extra_headers={"Prefer": "return=representation"},
+        )
+        return len(rows) > 0
 
     # ── P3: FX Rates ─────────────────────────────────────────────────────────
 

@@ -65,18 +65,42 @@ def compute_next_recurring_due_date(
 
 def build_loan_schedule(loan: LoanRecord) -> list[dict[str, Any]]:
     principal = float(loan.get("principal", 0))
-    term = max(1, int(loan.get("term_months", 1)))
-    cuota = float(loan.get("cuota", 0))
+    raw_term = loan.get("term_months")
+    if raw_term is None or int(raw_term) <= 0:
+        return []
+    term = int(raw_term)
     annual_rate = loan.get("annual_rate")
-    monthly_rate = (float(annual_rate) / 100.0 / 12.0) if annual_rate else 0.0
-    first_due = str(loan.get("first_due_date", "2026-01-01"))
-    pay_day = int(loan.get("payment_day", 1))
+    # Colombian EA -> monthly effective rate: (1 + EA)^(1/12) - 1
+    monthly_rate = (1.0 + float(annual_rate) / 100.0) ** (1.0 / 12.0) - 1.0 if annual_rate else 0.0
+    raw_cuota = loan.get("cuota")
+    if raw_cuota is not None and float(raw_cuota) > 0:
+        cuota = float(raw_cuota)
+    elif monthly_rate > 0:
+        cuota = round(
+            principal
+            * (monthly_rate * (1 + monthly_rate) ** term)
+            / ((1 + monthly_rate) ** term - 1),
+            2,
+        )
+    else:
+        cuota = round(principal / term, 2)
+
+    first_due = loan.get("first_due_date")
+    pay_day = loan.get("payment_day")
     paid_count = int(loan.get("paid_count", 0))
 
     remaining = principal
     schedule: list[dict[str, Any]] = []
     for idx in range(term):
-        due_date = add_months_date(first_due, idx, preferred_day=pay_day)
+        due_date: str | None = (
+            add_months_date(
+                first_due,
+                idx,
+                preferred_day=int(pay_day) if pay_day is not None else None,
+            )
+            if first_due
+            else None
+        )
         interest = round(remaining * monthly_rate, 2) if monthly_rate > 0 else 0.0
         principal_part = round(min(remaining, max(0.0, cuota - interest)), 2)
         if idx == term - 1 and remaining > 0:
@@ -99,16 +123,28 @@ def build_loan_schedule(loan: LoanRecord) -> list[dict[str, Any]]:
 
 def enrich_loan(loan: LoanRecord) -> dict[str, Any]:
     paid_count = int(loan.get("paid_count", 0))
-    term = int(loan.get("term_months", 1))
+    raw_term = loan.get("term_months")
+    term = int(raw_term) if raw_term is not None else None
     balance = float(loan.get("balance", 0))
-    remaining_installments = max(0, term - paid_count) if balance > 0 else 0
+    remaining_installments = (
+        max(0, term - paid_count) if (term is not None and balance > 0) else None
+    )
+    first_due = loan.get("first_due_date")
+    pay_day = loan.get("payment_day")
     next_due: str | None = None
-    if balance > 0 and paid_count < term:
+    if first_due and balance > 0 and (term is None or paid_count < term):
         next_due = add_months_date(
-            str(loan.get("first_due_date", "2026-01-01")),
+            first_due,
             paid_count,
-            preferred_day=int(loan.get("payment_day", 1)),
+            preferred_day=int(pay_day) if pay_day is not None else None,
         )
+    annual_rate = loan.get("annual_rate")
+    monthly_rate_pct = (
+        round(((1.0 + float(annual_rate) / 100.0) ** (1.0 / 12.0) - 1.0) * 100.0, 4)
+        if annual_rate is not None
+        else None
+    )
+    raw_cuota = loan.get("cuota")
     return {
         "id": loan["id"],
         "space_id": loan.get("space_id"),
@@ -117,14 +153,16 @@ def enrich_loan(loan: LoanRecord) -> dict[str, Any]:
         "balance": balance,
         "outstanding": balance,
         "currency": loan.get("currency", "COP"),
-        "annual_rate": loan.get("annual_rate"),
-        "cuota": float(loan.get("cuota", 0)),
+        "annual_rate": float(annual_rate) if annual_rate is not None else None,
+        "monthly_rate_pct": monthly_rate_pct,
+        "cuota": float(raw_cuota) if raw_cuota is not None else None,
+        "first_due_date": first_due,
         "next_due_date": next_due,
         "next_due": next_due,
         "paid_count": paid_count,
         "remaining_installments": remaining_installments,
         "term_months": term,
-        "payment_day": int(loan.get("payment_day", 1)),
+        "payment_day": int(pay_day) if pay_day is not None else None,
         "account": loan.get("account"),
         "notes": loan.get("notes"),
     }

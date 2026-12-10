@@ -50,11 +50,13 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "list_loans",
     "create_loan",
     "pay_loan",
+    "delete_loan",
     "create_transfer",
     "get_budgets",
     "upsert_budget",
     "list_recurring",
     "pay_recurring",
+    "delete_recurring",
     "get_fx_rate",
 )
 
@@ -281,6 +283,17 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "delete_loan",
+            "title": "Delete Loan",
+            "description": "Permanently deletes a loan owned by the authenticated user.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "string", "description": "Loan ID to delete"}},
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "create_transfer",
             "title": "Transfer Between Own Accounts",
             "description": "Moves money between two own accounts without affecting monthly income or expenses.",
@@ -324,6 +337,17 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "date": {"type": "string"},
                     "amount": {"type": "number"},
                 },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "delete_recurring",
+            "title": "Delete Recurring Expense",
+            "description": "Permanently deletes a recurring item owned by the authenticated user.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "string", "description": "Recurring ID to delete"}},
                 "additionalProperties": False,
             },
         },
@@ -444,6 +468,9 @@ async def _dispatch_tool(
         loan_id = str(args.get("id", ""))
         payload = {k: v for k, v in args.items() if k != "id"}
         method, path, body = "POST", f"/api/v1/loans/{quote(loan_id, safe='')}/payments", payload
+    elif tool_name == "delete_loan":
+        loan_id = str(args.get("id", ""))
+        method, path = "DELETE", f"/api/v1/loans/{quote(loan_id, safe='')}"
     elif tool_name == "create_transfer":
         method, path, body = "POST", "/api/v1/transfers", args
     elif tool_name == "get_budgets":
@@ -465,6 +492,9 @@ async def _dispatch_tool(
         rec_id = str(args.get("id", ""))
         payload = {k: v for k, v in args.items() if k != "id"}
         method, path, body = "POST", f"/api/v1/recurring/{quote(rec_id, safe='')}/pay", payload
+    elif tool_name == "delete_recurring":
+        rec_id = str(args.get("id", ""))
+        method, path = "DELETE", f"/api/v1/recurring/{quote(rec_id, safe='')}"
     elif tool_name == "get_fx_rate":
         q = urlencode(
             {k: v for k, v in args.items() if k in {"base", "quote", "date"} and v is not None}

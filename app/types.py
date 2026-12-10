@@ -147,11 +147,11 @@ class LoanRecord(TypedDict, total=False):
     balance: float
     currency: str
     annual_rate: float | None
-    term_months: int
-    cuota: float
-    first_due_date: str
-    payment_day: int
-    account: str
+    term_months: int | None
+    cuota: float | None
+    first_due_date: str | None
+    payment_day: int | None
+    account: str | None
     paid_count: int
     notes: str | None
     created_at: str
@@ -266,12 +266,14 @@ class GoldVaultStore(Protocol):
     async def list_loans(self, user_id: str, space_id: str | None = None) -> list[LoanRecord]: ...
     async def get_loan(self, user_id: str, loan_id: str) -> LoanRecord | None: ...
     async def upsert_loan(self, loan: LoanRecord) -> LoanRecord: ...
+    async def delete_loan(self, user_id: str, loan_id: str) -> bool: ...
     # Recurring (P3)
     async def list_recurring(
         self, user_id: str, space_id: str | None = None
     ) -> list[RecurringRecord]: ...
     async def get_recurring(self, user_id: str, rec_id: str) -> RecurringRecord | None: ...
     async def upsert_recurring(self, item: RecurringRecord) -> RecurringRecord: ...
+    async def delete_recurring(self, user_id: str, rec_id: str) -> bool: ...
     # FX Rates (P3)
     async def get_fx_rate(
         self, user_id: str, rate_date: str, base: str, quote: str
