@@ -609,12 +609,28 @@ def create_api_router() -> APIRouter:
         auth, store, err = await _auth(request, background_tasks)
         if err or not auth or not store:
             return err or _store_unavailable(rate)
-        spaces, goals, movements, profile = await asyncio.gather(
+        core_task = asyncio.gather(
             store.list_spaces(auth.user_id),
             store.list_goals(auth.user_id),
             store.list_movements(auth.user_id, limit=2000),
             store.get_profile(auth.user_id),
         )
+        ledger_task = asyncio.gather(
+            store.list_accounts(auth.user_id),
+            store.list_credit_cards(auth.user_id),
+            store.list_loans(auth.user_id),
+            store.list_recurring(auth.user_id),
+        )
+        spaces, goals, movements, profile = await core_task
+        accounts, credit_cards, loans, recurring = await ledger_task
+        fx_date = current_iso_date()
+        stored_fx = await store.get_fx_rate(auth.user_id, fx_date, "USD", "COP")
+        if stored_fx is not None:
+            fx_rate_usd_cop = float(stored_fx["rate"])
+        else:
+            live_rate, _ = await fetch_live_fx_rate("USD", "COP")
+            fx_rate_usd_cop = float(live_rate)
+
         return json_response(
             {
                 "ok": True,
@@ -622,6 +638,11 @@ def create_api_router() -> APIRouter:
                 "goals": goals,
                 "movements": movements,
                 "profile": profile,
+                "accounts": [format_account(a) for a in accounts],
+                "credit_cards": [format_credit_card(c) for c in credit_cards],
+                "loans": [enrich_loan(ln) for ln in loans],
+                "recurring": [format_recurring(r) for r in recurring],
+                "fx_rate_usd_cop": fx_rate_usd_cop,
             },
             200,
             rate,
