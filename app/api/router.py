@@ -2272,6 +2272,31 @@ def create_api_router() -> APIRouter:
             for ln in stored_loans
             if float(ln.get("balance", 0)) > 0
         }
+        scheduled_loan_payments: list[dict[str, Any]] = []
+        for ln in stored_loans:
+            if float(ln.get("balance", 0)) <= 0:
+                continue
+            for row in build_loan_schedule(ln):
+                due_d = row.get("due_date")
+                if row.get("status") != "pending" or not due_d:
+                    continue
+                if start_d and due_d < start_d:
+                    continue
+                if end_d and due_d > end_d:
+                    continue
+                scheduled_loan_payments.append(
+                    {
+                        "loan_id": ln["id"],
+                        "loan_name": ln["name"],
+                        "installment": row["installment"],
+                        "due_date": due_d,
+                        "amount": round(float(row["amount"]), 2),
+                    }
+                )
+        scheduled_loan_payments_total = round(
+            sum(float(item["amount"]) for item in scheduled_loan_payments), 2
+        )
+
         total_debt = round(sum(debt_by_card.values()) + sum(debt_by_loan.values()), 2)
         savings_balance = round(
             sum(float(a.get("balance", 0)) for a in stored_accounts if a.get("type") == "savings"),
@@ -2280,6 +2305,10 @@ def create_api_router() -> APIRouter:
         total_liquid_balance = round(sum(float(a.get("balance", 0)) for a in stored_accounts), 2)
         committed = expense + saving + debt_payments
         free_cash = income - committed
+        projected_committed = round(
+            committed + pending_expense_total + scheduled_loan_payments_total, 2
+        )
+        projected_free_cash = round((income + pending_income_total) - projected_committed, 2)
         pending_count = pending_income_count + pending_expense_count
         pending_total = pending_expense_total
 
@@ -2301,6 +2330,11 @@ def create_api_router() -> APIRouter:
             "available": income - expense - saving,
             "free_cash": free_cash,
             "closing_balance": opening_balance + free_cash,
+            "scheduled_loan_payments_count": len(scheduled_loan_payments),
+            "scheduled_loan_payments_total": scheduled_loan_payments_total,
+            "scheduled_loan_payments": scheduled_loan_payments,
+            "projected_committed": projected_committed,
+            "projected_free_cash": projected_free_cash,
             "movement_count": len(active),
             "pending_count": pending_count,
             "pending_total": pending_total,

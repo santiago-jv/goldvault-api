@@ -1350,7 +1350,7 @@ async def test_all_15_audit_defects_fixed() -> None:
         await client.delete(f"/api/v1/movements/{inc_id}", headers=auth)
         assert (await client.get(f"/api/v1/movements/{inc_id}", headers=auth)).status_code == 404
 
-        # #9: Loan schedule solves implied monthly rate when annual_rate is omitted
+        # #9: Loan schedule solves implied monthly rate + /summary includes scheduled loan cuota inside cycle
         ln = await client.post(
             "/api/v1/loans",
             headers=auth,
@@ -1359,6 +1359,8 @@ async def test_all_15_audit_defects_fixed() -> None:
                 "principal": 10884808,
                 "cuota": 1036514,
                 "term_months": 12,
+                "first_due_date": "2027-01-08",
+                "payment_day": 8,
             },
         )
         assert ln.status_code == 201
@@ -1369,6 +1371,15 @@ async def test_all_15_audit_defects_fixed() -> None:
         assert sched[0]["interest"] > 0
         assert sched[-1]["balance"] == 0.0
         assert sched[-1]["amount"] > 0
+
+        # Jan 8 cuota falls inside cycle 2026-12 (2026-12-10 -> 2027-01-09)
+        cyc_with_loan = (await client.get("/api/v1/summary?cycle=2026-12", headers=auth)).json()[
+            "summary"
+        ]
+        assert cyc_with_loan["scheduled_loan_payments_count"] == 1
+        assert cyc_with_loan["scheduled_loan_payments_total"] == 1036514.0
+        assert cyc_with_loan["scheduled_loan_payments"][0]["due_date"] == "2027-01-08"
+        assert cyc_with_loan["projected_committed"] == 1036514.0
 
         # #13: /fx reports live fallback honestly for historical dates
         fx_hist = (await client.get("/api/v1/fx?date=2025-06-01", headers=auth)).json()
