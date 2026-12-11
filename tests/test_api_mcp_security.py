@@ -1230,6 +1230,9 @@ async def test_cycle_ranges_single_movement_skip_recurring_delete_budget_and_deb
         del_rec = await client.delete(f"/api/v1/recurring/{rec_id}", headers=auth)
         assert del_rec.status_code == 200
         assert del_rec.json()["deleted_id"] == rec_id
+        # Verify orphan skip token was pruned from space.rec_skipped
+        sp_after_del = (await client.get("/api/v1/spaces", headers=auth)).json()["spaces"][0]
+        assert not any(s.startswith(f"{rec_id}:") for s in (sp_after_del.get("rec_skipped") or []))
 
         # 8. DELETE /budgets/{id}
         del_b = await client.delete("/api/v1/budgets/bdg_mercado", headers=auth)
@@ -1342,15 +1345,16 @@ async def test_all_15_audit_defects_fixed() -> None:
         )
         assert bad_qs.status_code == 400
 
-        # #8 & #15: GET /movements/{id} includes installment_plan key and returns 404 after DELETE
+        # #8 & #15: GET /movements/{id} includes installment_plan inside movement & top-level, 404 after DELETE
         single_ok = await client.get(f"/api/v1/movements/{inc_id}", headers=auth)
         assert single_ok.status_code == 200
         assert "installment_plan" in single_ok.json()
-        assert single_ok.json()["installment_plan"] is None
+        assert "installment_plan" in single_ok.json()["movement"]
+        assert single_ok.json()["movement"]["installment_plan"] is None
         await client.delete(f"/api/v1/movements/{inc_id}", headers=auth)
         assert (await client.get(f"/api/v1/movements/{inc_id}", headers=auth)).status_code == 404
 
-        # #9: Loan schedule solves implied monthly rate + /summary includes scheduled loan cuota inside cycle
+        # #9: Loan schedule solves implied monthly rate + /summary includes scheduled loan cuota inside committed
         ln = await client.post(
             "/api/v1/loans",
             headers=auth,
@@ -1372,20 +1376,21 @@ async def test_all_15_audit_defects_fixed() -> None:
         assert sched[-1]["balance"] == 0.0
         assert sched[-1]["amount"] > 0
 
-        # Jan 8 cuota falls inside cycle 2026-12 (2026-12-10 -> 2027-01-09)
+        # Jan 8 cuota falls inside cycle 2026-12 (2026-12-10 -> 2027-01-09) and counts in committed
         cyc_with_loan = (await client.get("/api/v1/summary?cycle=2026-12", headers=auth)).json()[
             "summary"
         ]
         assert cyc_with_loan["scheduled_loan_payments_count"] == 1
         assert cyc_with_loan["scheduled_loan_payments_total"] == 1036514.0
+        assert cyc_with_loan["committed"] == 1036514.0
         assert cyc_with_loan["scheduled_loan_payments"][0]["due_date"] == "2027-01-08"
-        assert cyc_with_loan["projected_committed"] == 1036514.0
 
-        # #13: /fx reports live fallback honestly for historical dates
-        fx_hist = (await client.get("/api/v1/fx?date=2025-06-01", headers=auth)).json()
-        assert fx_hist["requested_date"] == "2025-06-01"
-        assert fx_hist["is_live_fallback"] is True
-        assert fx_hist["as_of"] != "2025-06-01"
+        # #13: /fx returns real historical rates for past dates (different from today's rate)
+        fx_2025 = (await client.get("/api/v1/fx?date=2025-06-01", headers=auth)).json()
+        fx_2026 = (await client.get("/api/v1/fx?date=2026-01-15", headers=auth)).json()
+        assert fx_2025["as_of"] == "2025-06-01"
+        assert fx_2025["is_live_fallback"] is False
+        assert fx_2025["rate"] != fx_2026["rate"]
 
         # #14: /openapi.json reflects v2.1.0 and exposes request schemas
         spec = (await client.get("/openapi.json")).json()

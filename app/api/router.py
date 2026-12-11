@@ -119,6 +119,27 @@ async def fetch_live_fx_rate(base: str = "USD", quote_ccy: str = "COP") -> tuple
     return (DEFAULT_USD_COP_RATE if base == "USD" and quote_ccy == "COP" else 1.0), "fallback"
 
 
+async def fetch_historical_fx_rate(
+    rate_date: str, base: str = "USD", quote_ccy: str = "COP"
+) -> tuple[float, str] | None:
+    if base == quote_ccy:
+        return 1.0, "identity"
+    base_l = base.lower()
+    quote_l = quote_ccy.lower()
+    url = f"https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@{rate_date}/v1/currencies/{base_l}.json"
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            res = await client.get(url)
+        if res.is_success:
+            data = res.json()
+            rate = data.get(base_l, {}).get(quote_l) if isinstance(data, dict) else None
+            if isinstance(rate, (int, float)) and rate > 0:
+                return float(rate), "currency-api (historical)"
+    except Exception:
+        pass
+    return None
+
+
 async def authenticate_request(
     request: Request,
     store: GoldVaultStore,
@@ -1915,9 +1936,20 @@ def create_api_router() -> APIRouter:
         clean_id = unquote(rec_id)
         if not is_safe_id(clean_id):
             return json_response({"ok": False, "error": "Invalid recurring identifier."}, 400, rate)
+        rec = await store.get_recurring(auth.user_id, clean_id)
         deleted = await store.delete_recurring(auth.user_id, clean_id)
         if not deleted:
             return json_response({"ok": False, "error": "Recurring item not found."}, 404, rate)
+        # Clean up any orphan skip entries (`{rec_id}:YYYY-MM`) in the space
+        spaces = await store.list_spaces(auth.user_id)
+        prefix = f"{clean_id}:"
+        for sp in spaces:
+            if rec and sp.get("id") != rec.get("space_id"):
+                continue
+            existing_skips = list(sp.get("rec_skipped") or [])
+            cleaned_skips = [s for s in existing_skips if not s.startswith(prefix)]
+            if len(cleaned_skips) != len(existing_skips):
+                await store.upsert_space({**sp, "rec_skipped": cleaned_skips})
         return json_response({"ok": True, "deleted_id": clean_id}, 200, rate)
 
     @router.post("/recurring/{rec_id}/pay")
@@ -2012,6 +2044,37 @@ def create_api_router() -> APIRouter:
                 200,
                 rate,
             )
+        if rate_date < today:
+            hist = await fetch_historical_fx_rate(rate_date, base, quote_ccy)
+            if hist is not None:
+                hist_rate, hist_src = hist
+                return json_response(
+                    {
+                        "ok": True,
+                        "base": base,
+                        "quote": quote_ccy,
+                        "date": rate_date,
+                        "requested_date": rate_date,
+                        "as_of": rate_date,
+                        "is_live_fallback": False,
+                        "rate": hist_rate,
+                        "source": hist_src,
+                    },
+                    200,
+                    rate,
+                )
+            return json_response(
+                {
+                    "ok": False,
+                    "error": (
+                        f"No historical FX rate available for {base}/{quote_ccy} on {rate_date}. "
+                        "Pin one with POST /api/v1/fx."
+                    ),
+                },
+                404,
+                rate,
+            )
+
         live_rate, src = await fetch_live_fx_rate(base, quote_ccy)
         return json_response(
             {
@@ -2303,11 +2366,10 @@ def create_api_router() -> APIRouter:
             2,
         )
         total_liquid_balance = round(sum(float(a.get("balance", 0)) for a in stored_accounts), 2)
-        committed = expense + saving + debt_payments
-        free_cash = income - committed
-        projected_committed = round(
-            committed + pending_expense_total + scheduled_loan_payments_total, 2
-        )
+        paid_committed = expense + saving + debt_payments
+        committed = round(paid_committed + scheduled_loan_payments_total, 2)
+        free_cash = round(income - committed, 2)
+        projected_committed = round(committed + pending_expense_total, 2)
         projected_free_cash = round((income + pending_income_total) - projected_committed, 2)
         pending_count = pending_income_count + pending_expense_count
         pending_total = pending_expense_total
@@ -2326,10 +2388,11 @@ def create_api_router() -> APIRouter:
             "expense": expense,
             "saving": saving,
             "debt_payments": debt_payments,
+            "paid_committed": paid_committed,
             "committed": committed,
             "available": income - expense - saving,
             "free_cash": free_cash,
-            "closing_balance": opening_balance + free_cash,
+            "closing_balance": round(opening_balance + (income - paid_committed), 2),
             "scheduled_loan_payments_count": len(scheduled_loan_payments),
             "scheduled_loan_payments_total": scheduled_loan_payments_total,
             "scheduled_loan_payments": scheduled_loan_payments,
@@ -2535,8 +2598,7 @@ def create_api_router() -> APIRouter:
         if deduped:
             payload["idempotent"] = True
         if inst_list is not None:
-            payload["movements"] = inst_list
-            payload["installment_plan"] = [
+            plan = [
                 {
                     "movement_id": m["id"],
                     "installment": (m.get("installments") or {}).get("index"),
@@ -2546,6 +2608,11 @@ def create_api_router() -> APIRouter:
                 }
                 for m in inst_list
             ]
+            payload["movement"] = {**created, "installment_plan": plan}
+            payload["movements"] = inst_list
+            payload["installment_plan"] = plan
+        else:
+            payload["movement"] = {**created, "installment_plan": None}
         return json_response(payload, mv_status, rate)
 
     @router.get("/movements/{movement_id}")
@@ -2590,7 +2657,13 @@ def create_api_router() -> APIRouter:
                 for m in siblings
             ]
         return json_response(
-            {"ok": True, "movement": mv, "installment_plan": installment_plan}, 200, rate
+            {
+                "ok": True,
+                "movement": {**mv, "installment_plan": installment_plan},
+                "installment_plan": installment_plan,
+            },
+            200,
+            rate,
         )
 
     @router.put("/movements/{movement_id}")

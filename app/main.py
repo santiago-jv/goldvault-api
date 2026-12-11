@@ -154,7 +154,16 @@ def create_app(
             logger.exception("[goldvault-api] Unhandled server error")
             return json_response({"ok": False, "error": "Internal server error."}, 500, rate)
 
-        return apply_standard_headers(response, rate)
+        response = apply_standard_headers(response, rate)
+        if request.url.path == "/swagger":
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                "img-src 'self' data: https:; font-src 'self' data: https://cdn.jsdelivr.net; "
+                "connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+            )
+        return response
 
     @app.get("/", include_in_schema=False)
     @app.get("/docs", include_in_schema=False)
