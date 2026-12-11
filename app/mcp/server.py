@@ -386,13 +386,15 @@ async def _dispatch_tool(
             {
                 k: v
                 for k, v in args.items()
-                if k in {"ym", "from", "to", "space_id"} and v is not None
+                if k in {"ym", "cycle", "cycle_ym", "from", "to", "space_id"} and v is not None
             }
         )
         method, path = "GET", f"/api/v1/summary{f'?{q}' if q else ''}"
     elif tool_name == "list_movements":
         allowed = {
             "ym",
+            "cycle",
+            "cycle_ym",
             "from",
             "to",
             "space_id",

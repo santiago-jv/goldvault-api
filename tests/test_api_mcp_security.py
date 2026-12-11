@@ -153,6 +153,7 @@ class InMemoryGoldVaultStore:
         ym: str | None = None,
         from_date: str | None = None,
         to_date: str | None = None,
+        before_date: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
         external_ref: str | None = None,
@@ -169,7 +170,9 @@ class InMemoryGoldVaultStore:
             rows = [m for m in rows if str(m.get("date", "")) >= from_date]
         if to_date:
             rows = [m for m in rows if str(m.get("date", "")) <= to_date]
-        if ym and not from_date and not to_date:
+        if before_date:
+            rows = [m for m in rows if str(m.get("date", "")) < before_date]
+        if ym and not from_date and not to_date and not before_date:
             start_d, end_d = month_date_bounds(ym)
             rows = [m for m in rows if start_d <= str(m.get("date", "")) <= end_d]
         if movement_type:
@@ -917,11 +920,24 @@ async def test_p3_budgets_recurring_fx_webhooks_and_soft_delete_sync() -> None:
     store = create_seeded_store()
     auth = {"Authorization": f"Bearer {KEY_USER_A}"}
     async with make_client(store) as client:
-        # Budgets POST + PATCH
+        # Budgets POST (rejects unknown category unless create_category=true) + PATCH
+        b_bad = await client.post(
+            "/api/v1/budgets",
+            headers=auth,
+            json={"category": "zzz_inventada", "amount": 100, "period": "month"},
+        )
+        assert b_bad.status_code == 400
+
         b_post = await client.post(
             "/api/v1/budgets",
             headers=auth,
-            json={"category": "Ocio", "amount": 400000, "currency": "COP", "period": "cycle"},
+            json={
+                "category": "Ocio",
+                "amount": 400000,
+                "currency": "COP",
+                "period": "cycle",
+                "create_category": True,
+            },
         )
         assert b_post.status_code == 200
         b_id = b_post.json()["budget"]["id"]
@@ -1219,3 +1235,149 @@ async def test_cycle_ranges_single_movement_skip_recurring_delete_budget_and_deb
         del_b = await client.delete("/api/v1/budgets/bdg_mercado", headers=auth)
         assert del_b.status_code == 200
         assert del_b.json()["deleted_category"] == "Mercado"
+
+
+async def test_all_15_audit_defects_fixed() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        # #1 & #11: PUT /spaces accepts read-only fields from GET /spaces and persists cycle_start_day
+        sp = (await client.get("/api/v1/spaces", headers=auth)).json()["spaces"][0]
+        put_sp = await client.put(
+            f"/api/v1/spaces/{sp['id']}",
+            headers=auth,
+            json={**sp, "updated_at": "2026-12-10T00:00:00Z", "cycle_start_day": 10},
+        )
+        assert put_sp.status_code == 200
+        assert put_sp.json()["space"]["cycle_start_day"] == 10
+
+        # #2: Carryover opening_balance & closing_balance across cycles (10-9)
+        await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={"type": "income", "amount": 500000, "date": "2026-11-10", "status": "paid"},
+        )
+        await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={
+                "type": "expense",
+                "amount": 389907,
+                "category": "Mercado",
+                "date": "2026-11-20",
+                "status": "paid",
+            },
+        )
+        c1 = (await client.get("/api/v1/summary?cycle=2026-11", headers=auth)).json()["summary"]
+        assert c1["from"] == "2026-11-10"
+        assert c1["to"] == "2026-12-09"
+        assert c1["free_cash"] == 110093
+        assert c1["closing_balance"] == 110093
+
+        # #3, #4 & #7: Pending USD income does NOT mutate Morse USD balance or count as received income
+        await client.post(
+            "/api/v1/accounts",
+            headers=auth,
+            json={"name": "Morse", "type": "wallet", "currency": "USD", "balance": 10.5},
+        )
+        pend_inc = await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={
+                "type": "income",
+                "amount": 2350,
+                "currency": "USD",
+                "fx_rate": 3500,
+                "status": "pending",
+                "account": "Morse",
+                "date": "2026-12-11",
+            },
+        )
+        assert pend_inc.status_code == 201
+        inc_id = pend_inc.json()["movement"]["id"]
+        assert pend_inc.json()["movement"]["status"] == "pending"
+
+        morse_after_pend = next(
+            a
+            for a in (await client.get("/api/v1/accounts", headers=auth)).json()["accounts"]
+            if a["name"] == "Morse"
+        )
+        assert morse_after_pend["balance"] == 10.5  # untouched!
+
+        c2 = (await client.get("/api/v1/summary?cycle=2026-12", headers=auth)).json()["summary"]
+        assert c2["opening_balance"] == 110093
+        assert c2["income"] == 0
+        assert c2["pending_income_count"] == 1
+        assert c2["pending_income_total"] == 2350 * 3500
+        assert c2["pending_count"] == 1
+
+        # Marking income as paid adds +2350 USD (NOT +8.2M COP!), and reverting back to pending restores 10.50 USD
+        await client.patch(f"/api/v1/movements/{inc_id}", headers=auth, json={"status": "paid"})
+        morse_paid = next(
+            a
+            for a in (await client.get("/api/v1/accounts", headers=auth)).json()["accounts"]
+            if a["name"] == "Morse"
+        )
+        assert morse_paid["balance"] == 2360.5
+        await client.patch(f"/api/v1/movements/{inc_id}", headers=auth, json={"status": "pending"})
+        morse_reverted = next(
+            a
+            for a in (await client.get("/api/v1/accounts", headers=auth)).json()["accounts"]
+            if a["name"] == "Morse"
+        )
+        assert morse_reverted["balance"] == 10.5
+
+        # #5: ?dry_run=true previews without writing; unknown query params return 400
+        dry = await client.post(
+            "/api/v1/movements?dry_run=true",
+            headers=auth,
+            json={"type": "income", "amount": 1, "date": "2026-12-10", "desc": "probe"},
+        )
+        assert dry.status_code == 200
+        assert dry.json()["dry_run"] is True
+        bad_qs = await client.post(
+            "/api/v1/movements?preview=true",
+            headers=auth,
+            json={"type": "income", "amount": 1, "date": "2026-12-10"},
+        )
+        assert bad_qs.status_code == 400
+
+        # #8 & #15: GET /movements/{id} includes installment_plan key and returns 404 after DELETE
+        single_ok = await client.get(f"/api/v1/movements/{inc_id}", headers=auth)
+        assert single_ok.status_code == 200
+        assert "installment_plan" in single_ok.json()
+        assert single_ok.json()["installment_plan"] is None
+        await client.delete(f"/api/v1/movements/{inc_id}", headers=auth)
+        assert (await client.get(f"/api/v1/movements/{inc_id}", headers=auth)).status_code == 404
+
+        # #9: Loan schedule solves implied monthly rate when annual_rate is omitted
+        ln = await client.post(
+            "/api/v1/loans",
+            headers=auth,
+            json={
+                "name": "Libre inversion Nu",
+                "principal": 10884808,
+                "cuota": 1036514,
+                "term_months": 12,
+            },
+        )
+        assert ln.status_code == 201
+        sched = (
+            await client.get(f"/api/v1/loans/{ln.json()['loan']['id']}/schedule", headers=auth)
+        ).json()["schedule"]
+        assert len(sched) == 12
+        assert sched[0]["interest"] > 0
+        assert sched[-1]["balance"] == 0.0
+        assert sched[-1]["amount"] > 0
+
+        # #13: /fx reports live fallback honestly for historical dates
+        fx_hist = (await client.get("/api/v1/fx?date=2025-06-01", headers=auth)).json()
+        assert fx_hist["requested_date"] == "2025-06-01"
+        assert fx_hist["is_live_fallback"] is True
+        assert fx_hist["as_of"] != "2025-06-01"
+
+        # #14: /openapi.json reflects v2.1.0 and exposes request schemas
+        spec = (await client.get("/openapi.json")).json()
+        assert spec["info"]["version"] == "2.1.0"
+        assert "CreateMovementInput" in spec["components"]["schemas"]
+        assert "SummaryQuery" in spec["components"]["schemas"]

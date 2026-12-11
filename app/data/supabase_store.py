@@ -199,19 +199,22 @@ class SupabaseStore:
             rows: list[SpaceRecord] = await self._request(
                 "GET",
                 f"spaces?user_id=eq.{uid}"
-                "&select=id,user_id,name,emoji,categories,accounts,credit_cards,sources,frequents,budgets,rec_skipped,updated_at"
+                "&select=id,user_id,name,emoji,categories,accounts,credit_cards,sources,frequents,budgets,rec_skipped,cycle_start_day,updated_at"
                 "&order=created_at.asc",
             )
             return rows
         except RuntimeError as exc:
-            if "credit_cards" in str(exc):
+            if "credit_cards" in str(exc) or "cycle_start_day" in str(exc):
                 legacy: list[SpaceRecord] = await self._request(
                     "GET",
                     f"spaces?user_id=eq.{uid}"
                     "&select=id,user_id,name,emoji,categories,accounts,sources,frequents,budgets,rec_skipped,updated_at"
                     "&order=created_at.asc",
                 )
-                return [{**s, "credit_cards": s.get("credit_cards", [])} for s in legacy]
+                return [
+                    {**s, "credit_cards": s.get("credit_cards", []), "cycle_start_day": None}
+                    for s in legacy
+                ]
             raise
 
     async def upsert_space(self, space: SpaceRecord) -> SpaceRecord:
@@ -246,6 +249,7 @@ class SupabaseStore:
         ym: str | None = None,
         from_date: str | None = None,
         to_date: str | None = None,
+        before_date: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
         external_ref: str | None = None,
@@ -265,7 +269,9 @@ class SupabaseStore:
                 params.append(("date", f"gte.{from_date}"))
             if to_date:
                 params.append(("date", f"lte.{to_date}"))
-            if ym and not from_date and not to_date:
+            if before_date:
+                params.append(("date", f"lt.{before_date}"))
+            if ym and not from_date and not to_date and not before_date:
                 start_date, end_date = month_date_bounds(ym)
                 params.append(("date", f"gte.{start_date}"))
                 params.append(("date", f"lte.{end_date}"))

@@ -226,6 +226,7 @@ class GoldVaultStore(Protocol):
         ym: str | None = None,
         from_date: str | None = None,
         to_date: str | None = None,
+        before_date: str | None = None,
         movement_type: str | None = None,
         status: str | None = None,
         external_ref: str | None = None,

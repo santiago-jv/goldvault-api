@@ -3,7 +3,7 @@ from __future__ import annotations
 import calendar
 import re
 import unicodedata
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -45,6 +45,51 @@ def add_months_ym(ym: str, months: int, day: int = 1) -> str:
     return add_months_date(f"{ym}-{day:02d}", months, preferred_day=day)
 
 
+def cycle_date_bounds(cycle_ym: str, cycle_start_day: int) -> tuple[str, str]:
+    """Returns inclusive (start, end) dates for a billing cycle starting on cycle_start_day of cycle_ym."""
+    y_str, m_str = cycle_ym.split("-")
+    year, month = int(y_str), int(m_str)
+    clamped_start = min(cycle_start_day, calendar.monthrange(year, month)[1])
+    start_iso = f"{year:04d}-{month:02d}-{clamped_start:02d}"
+    if cycle_start_day <= 1:
+        end_day = calendar.monthrange(year, month)[1]
+        return start_iso, f"{year:04d}-{month:02d}-{end_day:02d}"
+    next_start_iso = add_months_date(start_iso, 1, preferred_day=cycle_start_day)
+    end_dt = datetime.fromisoformat(next_start_iso) - timedelta(days=1)
+    return start_iso, end_dt.strftime("%Y-%m-%d")
+
+
+def active_cycle_bounds(cycle_start_day: int, today_iso: str) -> tuple[str, str, str]:
+    """Returns (cycle_ym, start_date, end_date) for the billing cycle containing today_iso."""
+    y_str, m_str, d_str = today_iso.split("-")
+    year, month, day = int(y_str), int(m_str), int(d_str)
+    if day >= cycle_start_day:
+        cycle_ym = f"{year:04d}-{month:02d}"
+    else:
+        prev_month_iso = add_months_date(f"{year:04d}-{month:02d}-01", -1, preferred_day=1)
+        cycle_ym = prev_month_iso[:7]
+    start_d, end_d = cycle_date_bounds(cycle_ym, cycle_start_day)
+    return cycle_ym, start_d, end_d
+
+
+def solve_implied_monthly_rate(principal: float, cuota: float, term: int) -> float:
+    """Solves monthly interest rate r > 0 such that principal * r / (1 - (1+r)^-term) == cuota."""
+    if principal <= 0 or cuota <= 0 or term <= 1 or cuota * term <= principal:
+        return 0.0
+    low, high = 0.0, 1.0  # 0% to 100% monthly
+    for _ in range(50):
+        mid = (low + high) / 2.0
+        if mid <= 1e-12:
+            low = mid
+            continue
+        est = principal * (mid * (1.0 + mid) ** term) / ((1.0 + mid) ** term - 1.0)
+        if est < cuota:
+            low = mid
+        else:
+            high = mid
+    return (low + high) / 2.0
+
+
 def compute_next_recurring_due_date(
     day: int,
     last_paid_date: str | None,
@@ -70,9 +115,15 @@ def build_loan_schedule(loan: LoanRecord) -> list[dict[str, Any]]:
         return []
     term = int(raw_term)
     annual_rate = loan.get("annual_rate")
-    # Colombian EA -> monthly effective rate: (1 + EA)^(1/12) - 1
-    monthly_rate = (1.0 + float(annual_rate) / 100.0) ** (1.0 / 12.0) - 1.0 if annual_rate else 0.0
     raw_cuota = loan.get("cuota")
+    # Colombian EA -> monthly effective rate: (1 + EA)^(1/12) - 1; infer implied rate if omitted
+    if annual_rate is not None and float(annual_rate) > 0:
+        monthly_rate = (1.0 + float(annual_rate) / 100.0) ** (1.0 / 12.0) - 1.0
+    elif raw_cuota is not None and float(raw_cuota) * term > principal:
+        monthly_rate = solve_implied_monthly_rate(principal, float(raw_cuota), term)
+    else:
+        monthly_rate = 0.0
+
     if raw_cuota is not None and float(raw_cuota) > 0:
         cuota = float(raw_cuota)
     elif monthly_rate > 0:

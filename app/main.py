@@ -4,6 +4,7 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, Response
 
 from app.api.router import create_api_router
@@ -19,8 +20,57 @@ from app.security.guardrails import (
 )
 from app.types import GoldVaultStore
 from app.ui.docs_page import render_docs_html
+from app.validation.schemas import (
+    AccountAdjustmentInput,
+    BatchMovementsInput,
+    CreateAccountInput,
+    CreateCreditCardInput,
+    CreateFxRateInput,
+    CreateGoalInput,
+    CreateLoanInput,
+    CreateMovementInput,
+    CreateRecurringInput,
+    CreateTransferInput,
+    CreateWebhookInput,
+    ListMovementsQuery,
+    PayCreditCardInput,
+    PayLoanInput,
+    SkipRecurringInput,
+    SummaryQuery,
+    UpdateAccountInput,
+    UpdateCreditCardInput,
+    UpdateLoanInput,
+    UpdateMovementInput,
+    UpsertBudgetInput,
+    UpsertSpaceInput,
+)
 
 logger = logging.getLogger("goldvault-api")
+
+_OPENAPI_SCHEMA_MODELS = (
+    CreateMovementInput,
+    BatchMovementsInput,
+    UpdateMovementInput,
+    ListMovementsQuery,
+    SummaryQuery,
+    UpsertSpaceInput,
+    CreateAccountInput,
+    UpdateAccountInput,
+    AccountAdjustmentInput,
+    CreateCreditCardInput,
+    UpdateCreditCardInput,
+    PayCreditCardInput,
+    CreateLoanInput,
+    UpdateLoanInput,
+    PayLoanInput,
+    CreateTransferInput,
+    UpsertBudgetInput,
+    CreateRecurringInput,
+    SkipRecurringInput,
+    CreateFxRateInput,
+    CreateGoalInput,
+    CreateWebhookInput,
+)
 
 
 def create_app(
@@ -29,11 +79,37 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(
         title="GoldVault API & MCP",
-        version="2.0.0",
+        version="2.1.0",
         docs_url="/swagger",
         redoc_url=None,
         openapi_url="/openapi.json",
     )
+
+    def custom_openapi() -> dict[str, object]:
+        if app.openapi_schema:
+            return app.openapi_schema
+        schema = get_openapi(
+            title=app.title,
+            version=app.version,
+            description=(
+                "GoldVault Financial Ledger API v1 & Streamable HTTP MCP Server. "
+                "Supports custom billing cycles (cycle_start_day, from/to, cycle), "
+                "carryover opening/closing balances, idempotent writes, dry_run validation, "
+                "account balances, credit card debt & installments, loans, transfers, budgets, "
+                "recurring items, FX rates, and webhooks."
+            ),
+            routes=app.routes,
+        )
+        components = schema.setdefault("components", {})
+        schemas_dict = components.setdefault("schemas", {})
+        for model in _OPENAPI_SCHEMA_MODELS:
+            schemas_dict[model.__name__] = model.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = custom_openapi  # type: ignore[method-assign]
 
     @app.middleware("http")
     async def security_and_rate_limit_middleware(

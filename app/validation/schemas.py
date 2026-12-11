@@ -115,6 +115,8 @@ class UpdateMovementInput(StrictModel):
 
 class ListMovementsQuery(StrictModel):
     ym: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
+    cycle: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
+    cycle_ym: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
     from_date: str | None = Field(default=None, alias="from", pattern=ISO_DATE_RE.pattern)
     to_date: str | None = Field(default=None, alias="to", pattern=ISO_DATE_RE.pattern)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
@@ -131,6 +133,8 @@ class ListMovementsQuery(StrictModel):
 
 class SummaryQuery(StrictModel):
     ym: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
+    cycle: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
+    cycle_ym: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
     from_date: str | None = Field(default=None, alias="from", pattern=ISO_DATE_RE.pattern)
     to_date: str | None = Field(default=None, alias="to", pattern=ISO_DATE_RE.pattern)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
@@ -153,6 +157,11 @@ class CategoryInput(StrictModel):
 
 
 class UpsertSpaceInput(StrictModel):
+    # Read-only fields returned by GET /spaces are accepted and ignored for round-trip convenience
+    id: str | None = Field(default=None, max_length=80)
+    user_id: str | None = Field(default=None, max_length=80)
+    updated_at: str | None = Field(default=None, max_length=60)
+    created_at: str | None = Field(default=None, max_length=60)
     name: str = Field(min_length=1, max_length=160)
     emoji: str = Field(default="💰", max_length=16)
     categories: list[CategoryInput] = Field(max_length=100)
@@ -346,6 +355,7 @@ class UpsertBudgetInput(StrictModel):
     currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
     period: BudgetPeriod = "month"
     ym: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
+    create_category: bool = False
 
 
 class PatchBudgetInput(StrictModel):

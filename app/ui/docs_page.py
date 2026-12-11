@@ -142,13 +142,13 @@ X-API-Key: gv_live_TU_API_KEY</pre>
       <h2>3. Referencia REST API v1</h2>
       <p>Base URL: <code class="inline-code">{api_base}</code></p>
       <div class="grid">
-        <div class="endpoint"><span class="method">GET</span><code>/spaces</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Espacios, cuentas y categorías</p></div>
-        <div class="endpoint"><span class="method">GET</span><code>/accounts</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Cuentas bancarias del espacio</p></div>
-        <div class="endpoint"><span class="method">GET</span><code>/credit-cards</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Tarjetas de crédito del espacio</p></div>
-        <div class="endpoint"><span class="method">GET</span><code>/budgets?ym=2026-11</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Presupuestos y gasto por categoría</p></div>
-        <div class="endpoint"><span class="method">GET</span><code>/summary?ym=2026-11</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Balance y desglose mensual</p></div>
-        <div class="endpoint"><span class="method">GET</span><code>/movements?updated_since=…</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Listar, filtrar y sync incremental</p></div>
-        <div class="endpoint"><span class="method">POST</span><code>/movements</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Registrar gasto/ingreso/ahorro</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/spaces</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Espacios, cuentas, categorías y <code>cycle_start_day</code></p></div>
+        <div class="endpoint"><span class="method">GET/POST</span><code>/accounts</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Cuentas bancarias, ahorro (<code>savings</code>), efectivo (<code>cash</code>)</p></div>
+        <div class="endpoint"><span class="method">GET/POST</span><code>/credit-cards</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Tarjetas, cupo, corte, deuda y pagos</p></div>
+        <div class="endpoint"><span class="method">GET/POST/DELETE</span><code>/budgets</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Presupuestos por mes o ciclo (<code>from</code>/<code>to</code>)</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/summary?cycle=2026-11</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Ciclo 10–9, <code>opening_balance</code>, deuda y flujo libre</p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/movements?from=…&amp;to=…</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Listar, <code>GET /movements/:id</code>, <code>updated_since</code></p></div>
+        <div class="endpoint"><span class="method">POST</span><code>/movements?dry_run=true</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Registrar gasto/ingreso/cuotas o validar en <code>dry_run</code></p></div>
         <div class="endpoint"><span class="method">PATCH</span><code>/movements/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Editar movimiento</p></div>
         <div class="endpoint"><span class="method">DELETE</span><code>/movements/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Eliminar movimiento</p></div>
         <div class="endpoint"><span class="method">POST</span><code>/credit-cards</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Crear tarjeta de crédito</p></div>

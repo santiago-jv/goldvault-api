@@ -11,8 +11,10 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 
 from app.api.finance_helpers import (
+    active_cycle_bounds,
     add_months_ym,
     build_loan_schedule,
+    cycle_date_bounds,
     dispatch_webhooks,
     enrich_loan,
     format_account,
@@ -318,12 +320,83 @@ async def _find_or_materialize_card(
     return None
 
 
+async def _apply_movement_balance_effect(
+    store: GoldVaultStore,
+    user_id: str,
+    space: SpaceRecord,
+    mv: MovementRecord,
+    *,
+    sign: int = 1,
+) -> None:
+    """
+    Applies (+1) or reverses (-1) a movement's balance effect on tracked accounts or credit cards.
+    Strictly ignores non-paid movements (pending/planned/cancelled) and respects account currency.
+    """
+    if mv.get("status") != "paid":
+        return
+    mtype = mv.get("type")
+    account_name = mv.get("account")
+    if not account_name:
+        return
+    mov_date = str(mv.get("date") or current_iso_date())
+    pm = mv.get("payment_method") or "account"
+
+    if pm == "credit_card" and mtype == "expense":
+        card = await _find_or_materialize_card(store, user_id, space, account_name)
+        if card is not None:
+            card_ccy = (card.get("currency") or "COP").upper()
+            orig_ccy = (mv.get("orig_currency") or "").upper()
+            orig_amt = mv.get("orig_amount")
+            effective_amt = (
+                float(orig_amt)
+                if (orig_amt is not None and orig_ccy == card_ccy)
+                else float(mv.get("amount", 0))
+            )
+            delta = sign * effective_amt
+            await store.upsert_credit_card(
+                {
+                    **card,
+                    "current_balance": round(
+                        max(0.0, float(card.get("current_balance", 0)) + delta), 2
+                    ),
+                }
+            )
+        return
+
+    if pm == "account" and mtype in {"income", "expense", "saving"}:
+        stored = await store.list_accounts(user_id, space["id"])
+        target = normalize_text(account_name)
+        match = next((a for a in stored if normalize_text(a["name"]) == target), None)
+        if match is None:
+            return
+        acct_ccy = (match.get("currency") or "COP").upper()
+        orig_ccy = (mv.get("orig_currency") or "").upper()
+        orig_amt = mv.get("orig_amount")
+        fx_val = mv.get("fx_rate")
+        if orig_amt is not None and orig_ccy == acct_ccy:
+            effective_amt = float(orig_amt)
+        elif acct_ccy != "COP" and fx_val is not None and fx_val > 0:
+            effective_amt = round(float(mv.get("amount", 0)) / float(fx_val), 2)
+        else:
+            effective_amt = float(mv.get("amount", 0))
+        direction = 1 if mtype == "income" else -1
+        delta = sign * direction * effective_amt
+        await store.upsert_account(
+            {
+                **match,
+                "balance": round(float(match.get("balance", 0)) + delta, 2),
+                "balance_as_of": mov_date,
+            }
+        )
+
+
 async def _create_single_movement_internal(
     store: GoldVaultStore,
     user_id: str,
     spaces: list[SpaceRecord],
     inp: CreateMovementInput,
     header_idempotency_key: str | None = None,
+    dry_run: bool = False,
 ) -> tuple[int, MovementRecord, list[MovementRecord] | None, bool, str | None]:
     """
     Core movement creation with strict idempotency, USD FX conversion, credit card
@@ -428,9 +501,13 @@ async def _create_single_movement_internal(
                 "orig_amount": round(inp.amount / count, 2) if is_usd else inp.orig_amount,
                 "fx_rate": (resolved_fx or DEFAULT_USD_COP_RATE) if is_usd else inp.fx_rate,
             }
-            created_rows.append(await store.create_movement(inst_record))
+            created_rows.append(inst_record)
 
-        if resolved_method == "credit_card":
+        if dry_run:
+            return 200, created_rows[0], created_rows, False, None
+
+        persisted_rows = [await store.create_movement(r) for r in created_rows]
+        if resolved_method == "credit_card" and inp.status == "paid":
             card = await _find_or_materialize_card(store, user_id, space, resolved_account)
             if card is not None:
                 await store.upsert_credit_card(
@@ -442,7 +519,7 @@ async def _create_single_movement_internal(
                     }
                 )
 
-        return 201, created_rows[0], created_rows, False, None
+        return 201, persisted_rows[0], persisted_rows, False, None
 
     record: MovementRecord = {
         "id": generate_secure_id("mv"),
@@ -456,7 +533,7 @@ async def _create_single_movement_internal(
         "category": (inp.category or "Otros") if inp.type == "expense" else None,
         "account": resolved_account,
         "payment_method": "credit_card" if resolved_method == "credit_card" else "account",
-        "status": "paid" if inp.type == "income" else inp.status,
+        "status": inp.status,
         "goal_id": inp.goal_id if inp.type == "saving" else None,
         "source": resolved_source,
         "external_ref": ext_ref,
@@ -465,28 +542,11 @@ async def _create_single_movement_internal(
         "orig_amount": inp.amount if is_usd else inp.orig_amount,
         "fx_rate": (resolved_fx or DEFAULT_USD_COP_RATE) if is_usd else inp.fx_rate,
     }
+    if dry_run:
+        return 200, record, None, False, None
+
     created = await store.create_movement(record)
-
-    # Update tracked account or credit card balance automatically
-    if resolved_method == "credit_card" and inp.type == "expense":
-        card = await _find_or_materialize_card(store, user_id, space, resolved_account)
-        if card is not None:
-            await store.upsert_credit_card(
-                {
-                    **card,
-                    "current_balance": round(float(card.get("current_balance", 0)) + amount_cop, 2),
-                }
-            )
-    elif resolved_method == "account":
-        if inp.type == "income":
-            await _adjust_account_balance_if_tracked(
-                store, user_id, space, resolved_account, amount_cop, mov_date
-            )
-        elif inp.type in {"expense", "saving"}:
-            await _adjust_account_balance_if_tracked(
-                store, user_id, space, resolved_account, -amount_cop, mov_date
-            )
-
+    await _apply_movement_balance_effect(store, user_id, space, created, sign=1)
     return 201, created, None, False, None
 
 
@@ -1580,18 +1640,43 @@ def create_api_router() -> APIRouter:
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
         budgets_map = dict(space.get("budgets") or {})
+        space_cats = list(space.get("categories") or [])
+        matched_cat = next(
+            (
+                c["name"]
+                for c in space_cats
+                if normalize_text(c["name"]) == normalize_text(parsed.category)
+            ),
+            None,
+        )
+        if matched_cat is None:
+            if not parsed.create_category:
+                return json_response(
+                    {
+                        "ok": False,
+                        "error": (
+                            f'Category "{parsed.category}" does not exist in this space. '
+                            "Use an existing category or pass create_category: true."
+                        ),
+                    },
+                    400,
+                    rate,
+                )
+            space_cats.append({"name": parsed.category, "icon": "🏷️"})
+            matched_cat = parsed.category
+
         if parsed.amount == 0:
-            budgets_map.pop(parsed.category, None)
+            budgets_map.pop(matched_cat, None)
         else:
-            budgets_map[parsed.category] = parsed.amount
-        await store.upsert_space({**space, "budgets": budgets_map})
+            budgets_map[matched_cat] = parsed.amount
+        await store.upsert_space({**space, "categories": space_cats, "budgets": budgets_map})
         return json_response(
             {
                 "ok": True,
                 "space_id": space["id"],
                 "budget": {
-                    "id": slugify_id("bdg", parsed.category),
-                    "category": parsed.category,
+                    "id": slugify_id("bdg", matched_cat),
+                    "category": matched_cat,
                     "limit": parsed.amount,
                     "currency": parsed.currency,
                     "period": parsed.period,
@@ -1908,7 +1993,8 @@ def create_api_router() -> APIRouter:
             return err or _store_unavailable(rate)
         base = (request.query_params.get("base") or "USD").upper()
         quote_ccy = (request.query_params.get("quote") or "COP").upper()
-        rate_date = request.query_params.get("date") or current_iso_date()
+        today = current_iso_date()
+        rate_date = request.query_params.get("date") or today
         stored = await store.get_fx_rate(auth.user_id, rate_date, base, quote_ccy)
         if stored:
             return json_response(
@@ -1917,6 +2003,9 @@ def create_api_router() -> APIRouter:
                     "base": stored["base"],
                     "quote": stored["quote"],
                     "date": stored["rate_date"],
+                    "requested_date": rate_date,
+                    "as_of": stored["rate_date"],
+                    "is_live_fallback": False,
                     "rate": float(stored["rate"]),
                     "source": stored.get("source", "manual"),
                 },
@@ -1929,7 +2018,10 @@ def create_api_router() -> APIRouter:
                 "ok": True,
                 "base": base,
                 "quote": quote_ccy,
-                "date": rate_date,
+                "date": today,
+                "requested_date": rate_date,
+                "as_of": today,
+                "is_live_fallback": rate_date != today,
                 "rate": live_rate,
                 "source": src,
             },
@@ -2043,9 +2135,6 @@ def create_api_router() -> APIRouter:
                 rate,
             )
 
-        has_range = bool(parsed.from_date or parsed.to_date)
-        ym = parsed.ym or current_year_month()
-        start_d, end_d = (parsed.from_date, parsed.to_date) if has_range else month_date_bounds(ym)
         spaces = await store.list_spaces(auth.user_id)
         space = resolve_default_space(spaces, parsed.space_id)
         if not space:
@@ -2053,27 +2142,72 @@ def create_api_router() -> APIRouter:
                 {"ok": False, "error": "Space not found for this user."}, 404, rate
             )
 
-        rows, stored_accounts, stored_cards, stored_loans = await asyncio.gather(
+        cycle_day = space.get("cycle_start_day")
+        cycle_param = parsed.cycle or parsed.cycle_ym
+        has_explicit_range = bool(parsed.from_date or parsed.to_date)
+
+        active_cycle_ym: str | None = None
+        if has_explicit_range:
+            start_d, end_d = parsed.from_date, parsed.to_date
+            ym_out: str | None = None
+        elif cycle_param:
+            effective_day = int(cycle_day) if cycle_day else 10
+            start_d, end_d = cycle_date_bounds(cycle_param, effective_day)
+            active_cycle_ym = cycle_param
+            ym_out = None
+        elif parsed.ym:
+            start_d, end_d = month_date_bounds(parsed.ym)
+            ym_out = parsed.ym
+        elif cycle_day and int(cycle_day) > 1:
+            active_cycle_ym, start_d, end_d = active_cycle_bounds(
+                int(cycle_day), current_iso_date()
+            )
+            ym_out = None
+        else:
+            ym_out = current_year_month()
+            start_d, end_d = month_date_bounds(ym_out)
+
+        rows, prior_rows, stored_accounts, stored_cards, stored_loans = await asyncio.gather(
             store.list_movements(
                 auth.user_id,
                 space_id=space["id"],
-                ym=None if has_range else ym,
-                from_date=parsed.from_date,
-                to_date=parsed.to_date,
+                from_date=start_d,
+                to_date=end_d,
                 limit=500,
             ),
+            store.list_movements(
+                auth.user_id,
+                space_id=space["id"],
+                before_date=start_d,
+                limit=2000,
+            )
+            if start_d
+            else asyncio.sleep(0, result=[]),
             store.list_accounts(auth.user_id, space["id"]),
             store.list_credit_cards(auth.user_id, space["id"]),
             store.list_loans(auth.user_id, space["id"]),
         )
         active = [m for m in rows if m.get("status") != "cancelled" and not m.get("deleted_at")]
 
+        opening_balance = 0
+        for pm in prior_rows:
+            if pm.get("deleted_at") or pm.get("status") != "paid":
+                continue
+            pamt = int(pm.get("amount", 0))
+            ptype = pm.get("type")
+            if ptype == "income":
+                opening_balance += pamt
+            elif ptype in {"expense", "saving", "card_payment", "loan_payment"}:
+                opening_balance -= pamt
+
         income = 0
         expense = 0
         saving = 0
         debt_payments = 0
-        pending_count = 0
-        pending_total = 0
+        pending_income_count = 0
+        pending_income_total = 0
+        pending_expense_count = 0
+        pending_expense_total = 0
         by_cat_map: dict[str, int] = {}
         by_account: dict[str, int] = {}
         by_credit_card: dict[str, int] = {}
@@ -2081,6 +2215,17 @@ def create_api_router() -> APIRouter:
         for m in active:
             amt = int(m.get("amount", 0))
             mtype = m.get("type")
+            mstatus = m.get("status") or "paid"
+
+            if mstatus in {"pending", "planned"}:
+                if mtype == "income":
+                    pending_income_count += 1
+                    pending_income_total += amt
+                elif mtype in {"expense", "saving", "card_payment", "loan_payment"}:
+                    pending_expense_count += 1
+                    pending_expense_total += amt
+                continue
+
             if mtype == "income":
                 income += amt
             elif mtype == "saving":
@@ -2102,9 +2247,6 @@ def create_api_router() -> APIRouter:
                 else:
                     acc = m.get("account") or "Sin cuenta"
                     by_account[acc] = by_account.get(acc, 0) + amt
-                if m.get("status") in {"pending", "planned"}:
-                    pending_count += 1
-                    pending_total += amt
 
         budgets = space.get("budgets") or {}
         by_category = []
@@ -2137,24 +2279,35 @@ def create_api_router() -> APIRouter:
         )
         total_liquid_balance = round(sum(float(a.get("balance", 0)) for a in stored_accounts), 2)
         committed = expense + saving + debt_payments
+        free_cash = income - committed
+        pending_count = pending_income_count + pending_expense_count
+        pending_total = pending_expense_total
 
         summary = {
-            "ym": None if has_range else ym,
+            "ym": ym_out,
+            "cycle": active_cycle_ym,
+            "cycle_start_day": cycle_day,
             "from": start_d,
             "to": end_d,
             "space_id": space["id"],
             "space_name": space["name"],
             "currency": "COP",
+            "opening_balance": opening_balance,
             "income": income,
             "expense": expense,
             "saving": saving,
             "debt_payments": debt_payments,
             "committed": committed,
             "available": income - expense - saving,
-            "free_cash": income - committed,
+            "free_cash": free_cash,
+            "closing_balance": opening_balance + free_cash,
             "movement_count": len(active),
             "pending_count": pending_count,
             "pending_total": pending_total,
+            "pending_income_count": pending_income_count,
+            "pending_income_total": pending_income_total,
+            "pending_expense_count": pending_expense_count,
+            "pending_expense_total": pending_expense_total,
             "by_category": by_category,
             "by_account": by_account,
             "by_credit_card": by_credit_card,
@@ -2187,12 +2340,21 @@ def create_api_router() -> APIRouter:
                 rate,
             )
 
+        eff_from = filters.from_date
+        eff_to = filters.to_date
+        cycle_param = filters.cycle or filters.cycle_ym
+        if cycle_param and not eff_from and not eff_to:
+            spaces = await store.list_spaces(auth.user_id)
+            space = resolve_default_space(spaces, filters.space_id)
+            cycle_day = int(space.get("cycle_start_day") or 10) if space else 10
+            eff_from, eff_to = cycle_date_bounds(cycle_param, cycle_day)
+
         rows = await store.list_movements(
             auth.user_id,
             space_id=filters.space_id,
-            ym=None if (filters.from_date or filters.to_date) else filters.ym,
-            from_date=filters.from_date,
-            to_date=filters.to_date,
+            ym=None if (eff_from or eff_to) else filters.ym,
+            from_date=eff_from,
+            to_date=eff_to,
             movement_type=filters.type,
             status=filters.status,
             external_ref=filters.external_ref,
@@ -2232,6 +2394,17 @@ def create_api_router() -> APIRouter:
         auth, store, err = await _auth(request, background_tasks, required_scope="write")
         if err or not auth or not store:
             return err or _store_unavailable(rate)
+        unknown_qs = set(request.query_params.keys()) - {"dry_run"}
+        if unknown_qs:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": f"Unknown query parameters: {', '.join(sorted(unknown_qs))}",
+                },
+                400,
+                rate,
+            )
+        dry_run = request.query_params.get("dry_run", "").lower() in {"1", "true", "yes"}
         ok, body, status, msg = await read_bounded_json_body(request)
         if not ok:
             return json_response({"ok": False, "error": msg}, status, rate)
@@ -2253,7 +2426,7 @@ def create_api_router() -> APIRouter:
         dedup_count = 0
         for item in batch.items:
             st, mv, inst_list, deduped, err_msg = await _create_single_movement_internal(
-                store, auth.user_id, spaces, item
+                store, auth.user_id, spaces, item, dry_run=dry_run
             )
             if err_msg:
                 return json_response({"ok": False, "error": err_msg}, st, rate)
@@ -2267,12 +2440,13 @@ def create_api_router() -> APIRouter:
         return json_response(
             {
                 "ok": True,
+                "dry_run": dry_run,
                 "count": len(results),
                 "created_count": created_count,
                 "deduplicated_count": dedup_count,
                 "movements": results,
             },
-            200 if created_count == 0 else 201,
+            200 if (dry_run or created_count == 0) else 201,
             rate,
         )
 
@@ -2282,6 +2456,17 @@ def create_api_router() -> APIRouter:
         auth, store, err = await _auth(request, background_tasks, required_scope="write")
         if err or not auth or not store:
             return err or _store_unavailable(rate)
+        unknown_qs = set(request.query_params.keys()) - {"dry_run"}
+        if unknown_qs:
+            return json_response(
+                {
+                    "ok": False,
+                    "error": f"Unknown query parameters: {', '.join(sorted(unknown_qs))}",
+                },
+                400,
+                rate,
+            )
+        dry_run = request.query_params.get("dry_run", "").lower() in {"1", "true", "yes"}
         ok, body, status, msg = await read_bounded_json_body(request)
         if not ok:
             return json_response({"ok": False, "error": msg}, status, rate)
@@ -2301,15 +2486,18 @@ def create_api_router() -> APIRouter:
         spaces = await store.list_spaces(auth.user_id)
         header_idem = request.headers.get("idempotency-key")
         mv_status, created, inst_list, deduped, mv_err = await _create_single_movement_internal(
-            store, auth.user_id, spaces, inp, header_idempotency_key=header_idem
+            store, auth.user_id, spaces, inp, header_idempotency_key=header_idem, dry_run=dry_run
         )
         if mv_err:
             return json_response({"ok": False, "error": mv_err}, mv_status, rate)
-        if not deduped:
+        if not deduped and not dry_run:
             background_tasks.add_task(
                 dispatch_webhooks, store, auth.user_id, "movement.created", dict(created)
             )
         payload: dict[str, Any] = {"ok": True, "movement": created}
+        if dry_run:
+            payload["dry_run"] = True
+            payload["would_create"] = not deduped
         if deduped:
             payload["idempotent"] = True
         if inst_list is not None:
@@ -2338,9 +2526,10 @@ def create_api_router() -> APIRouter:
         if not is_safe_id(clean_id):
             return json_response({"ok": False, "error": "Invalid movement identifier."}, 400, rate)
         mv = await store.get_movement(auth.user_id, clean_id)
-        if not mv:
+        include_deleted = request.query_params.get("include_deleted", "").lower() in {"1", "true"}
+        if not mv or (mv.get("deleted_at") and not include_deleted):
             return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
-        payload: dict[str, Any] = {"ok": True, "movement": mv}
+        installment_plan: list[dict[str, Any]] | None = None
         inst = mv.get("installments")
         if isinstance(inst, dict) and inst.get("group_id"):
             group_id = inst["group_id"]
@@ -2356,7 +2545,7 @@ def create_api_router() -> APIRouter:
                 ],
                 key=lambda m: int((m.get("installments") or {}).get("index") or 0),
             )
-            payload["installment_plan"] = [
+            installment_plan = [
                 {
                     "movement_id": m["id"],
                     "installment": (m.get("installments") or {}).get("index"),
@@ -2366,7 +2555,9 @@ def create_api_router() -> APIRouter:
                 }
                 for m in siblings
             ]
-        return json_response(payload, 200, rate)
+        return json_response(
+            {"ok": True, "movement": mv, "installment_plan": installment_plan}, 200, rate
+        )
 
     @router.put("/movements/{movement_id}")
     async def upsert_movement(
@@ -2449,10 +2640,20 @@ def create_api_router() -> APIRouter:
                 400,
                 rate,
             )
+        before_mv = await store.get_movement(auth.user_id, clean_id)
+        if not before_mv or before_mv.get("deleted_at"):
+            return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
         patch_data = parsed.model_dump(exclude_unset=True)
         updated = await store.update_movement(auth.user_id, clean_id, patch_data)
         if not updated:
             return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
+        # Reconcile tracked account / credit card balances when status, amount, or account changes
+        if any(k in patch_data for k in ("status", "amount", "account", "payment_method", "type")):
+            spaces = await store.list_spaces(auth.user_id)
+            space = resolve_default_space(spaces, before_mv.get("space_id"))
+            if space:
+                await _apply_movement_balance_effect(store, auth.user_id, space, before_mv, sign=-1)
+                await _apply_movement_balance_effect(store, auth.user_id, space, updated, sign=1)
         background_tasks.add_task(
             dispatch_webhooks, store, auth.user_id, "movement.updated", dict(updated)
         )
@@ -2469,9 +2670,15 @@ def create_api_router() -> APIRouter:
         clean_id = unquote(movement_id)
         if not is_safe_id(clean_id):
             return json_response({"ok": False, "error": "Invalid movement identifier."}, 400, rate)
+        before_mv = await store.get_movement(auth.user_id, clean_id)
         deleted = await store.delete_movement(auth.user_id, clean_id)
         if not deleted:
             return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
+        if before_mv and not before_mv.get("deleted_at"):
+            spaces = await store.list_spaces(auth.user_id)
+            space = resolve_default_space(spaces, before_mv.get("space_id"))
+            if space:
+                await _apply_movement_balance_effect(store, auth.user_id, space, before_mv, sign=-1)
         background_tasks.add_task(
             dispatch_webhooks, store, auth.user_id, "movement.deleted", {"id": clean_id}
         )
