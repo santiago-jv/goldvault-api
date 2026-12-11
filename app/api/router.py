@@ -263,22 +263,48 @@ def _store_unavailable(rate: RateLimitDecision | None) -> Response:
     )
 
 
+async def _resolve_usd_cop_rate(
+    store: GoldVaultStore, user_id: str, ref_date: str
+) -> float:
+    stored_fx = await store.get_fx_rate(user_id, ref_date, "USD", "COP")
+    if stored_fx is not None and float(stored_fx["rate"]) > 0:
+        return float(stored_fx["rate"])
+    live_rate, _ = await fetch_live_fx_rate("USD", "COP")
+    return float(live_rate) if live_rate > 0 else DEFAULT_USD_COP_RATE
+
+
 async def _adjust_account_balance_if_tracked(
     store: GoldVaultStore,
     user_id: str,
     space: SpaceRecord,
     account_name: str,
-    delta: float,
+    delta_cop: float,
     as_of: str,
+    *,
+    delta_usd: float | None = None,
+    fx_rate: float | None = None,
 ) -> AccountRecord | None:
     stored = await store.list_accounts(user_id, space["id"])
     target = normalize_text(account_name)
     match = next((a for a in stored if normalize_text(a["name"]) == target), None)
     if match is None:
         return None
+    acct_ccy = (match.get("currency") or "COP").upper()
+    if acct_ccy == "USD":
+        if delta_usd is not None:
+            effective_delta = float(delta_usd)
+        else:
+            rate = (
+                float(fx_rate)
+                if fx_rate is not None and fx_rate > 0
+                else await _resolve_usd_cop_rate(store, user_id, as_of)
+            )
+            effective_delta = round(delta_cop / rate, 2)
+    else:
+        effective_delta = delta_cop
     updated: AccountRecord = {
         **match,
-        "balance": round(float(match.get("balance", 0)) + delta, 2),
+        "balance": round(float(match.get("balance", 0)) + effective_delta, 2),
         "balance_as_of": as_of,
     }
     return await store.upsert_account(updated)
@@ -368,11 +394,18 @@ async def _apply_movement_balance_effect(
             card_ccy = (card.get("currency") or "COP").upper()
             orig_ccy = (mv.get("orig_currency") or "").upper()
             orig_amt = mv.get("orig_amount")
-            effective_amt = (
-                float(orig_amt)
-                if (orig_amt is not None and orig_ccy == card_ccy)
-                else float(mv.get("amount", 0))
-            )
+            fx_val = mv.get("fx_rate")
+            if orig_amt is not None and orig_ccy == card_ccy:
+                effective_amt = float(orig_amt)
+            elif card_ccy == "USD":
+                rate = (
+                    float(fx_val)
+                    if fx_val is not None and fx_val > 0
+                    else await _resolve_usd_cop_rate(store, user_id, mov_date)
+                )
+                effective_amt = round(float(mv.get("amount", 0)) / rate, 2)
+            else:
+                effective_amt = float(mv.get("amount", 0))
             delta = sign * effective_amt
             await store.upsert_credit_card(
                 {
@@ -396,8 +429,13 @@ async def _apply_movement_balance_effect(
         fx_val = mv.get("fx_rate")
         if orig_amt is not None and orig_ccy == acct_ccy:
             effective_amt = float(orig_amt)
-        elif acct_ccy != "COP" and fx_val is not None and fx_val > 0:
-            effective_amt = round(float(mv.get("amount", 0)) / float(fx_val), 2)
+        elif acct_ccy == "USD":
+            rate = (
+                float(fx_val)
+                if fx_val is not None and fx_val > 0
+                else await _resolve_usd_cop_rate(store, user_id, mov_date)
+            )
+            effective_amt = round(float(mv.get("amount", 0)) / rate, 2)
         else:
             effective_amt = float(mv.get("amount", 0))
         direction = 1 if mtype == "income" else -1
@@ -1551,10 +1589,24 @@ def create_api_router() -> APIRouter:
         amount_cop = round(parsed.amount * fx_val) if is_usd else round(parsed.amount)
 
         from_acct = await _adjust_account_balance_if_tracked(
-            store, auth.user_id, space, parsed.from_account, -amount_cop, tx_date
+            store,
+            auth.user_id,
+            space,
+            parsed.from_account,
+            -amount_cop,
+            tx_date,
+            delta_usd=(-parsed.amount if is_usd else None),
+            fx_rate=fx_val if is_usd else None,
         )
         to_acct = await _adjust_account_balance_if_tracked(
-            store, auth.user_id, space, parsed.to_account, amount_cop, tx_date
+            store,
+            auth.user_id,
+            space,
+            parsed.to_account,
+            amount_cop,
+            tx_date,
+            delta_usd=(parsed.amount if is_usd else None),
+            fx_rate=fx_val if is_usd else None,
         )
 
         # Accounting rule: internal transfer is neither income nor expense

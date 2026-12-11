@@ -1435,3 +1435,44 @@ async def test_all_15_audit_defects_fixed() -> None:
             2,
         )
         assert liq_sum["total_liquid_balance"] == expected_cop
+
+        # Regression: marking a COP movement paid on a USD account converts COP -> USD via FX rate
+        cop_inc = await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={
+                "type": "income",
+                "amount": 400000,
+                "currency": "COP",
+                "status": "pending",
+                "account": "Morse USD",
+                "date": "2026-12-11",
+            },
+        )
+        assert cop_inc.status_code == 201
+        cop_inc_id = cop_inc.json()["movement"]["id"]
+        # Mark paid -> should add 400,000 / 4,000 = 100.0 USD (total 110.0 USD), NOT 400,010.0!
+        patch_paid = await client.patch(
+            f"/api/v1/movements/{cop_inc_id}",
+            headers=auth,
+            json={"status": "paid"},
+        )
+        assert patch_paid.status_code == 200
+        morse_usd = next(
+            a
+            for a in (await client.get("/api/v1/accounts", headers=auth)).json()["accounts"]
+            if a["name"] == "Morse USD"
+        )
+        assert morse_usd["balance"] == 110.0
+        # Revert to pending -> back to 10.0 USD cleanly
+        await client.patch(
+            f"/api/v1/movements/{cop_inc_id}",
+            headers=auth,
+            json={"status": "pending"},
+        )
+        morse_reverted = next(
+            a
+            for a in (await client.get("/api/v1/accounts", headers=auth)).json()["accounts"]
+            if a["name"] == "Morse USD"
+        )
+        assert morse_reverted["balance"] == 10.0
