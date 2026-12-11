@@ -496,7 +496,7 @@ async def _create_single_movement_internal(
             share = base_share + (remainder if idx == 0 else 0)
             due_dt = add_months_ym(first_due_ym, idx, day=1)
             inst_record: MovementRecord = {
-                "id": generate_secure_id("mv"),
+                "id": "" if dry_run else generate_secure_id("mv"),
                 "user_id": user_id,
                 "space_id": space["id"],
                 "date": mov_date if idx == 0 else due_dt,
@@ -525,7 +525,11 @@ async def _create_single_movement_internal(
             created_rows.append(inst_record)
 
         if dry_run:
-            return 200, created_rows[0], created_rows, False, None
+            preview_rows: list[MovementRecord] = [
+                {**r, "id": None}  # type: ignore[typeddict-item]
+                for r in created_rows
+            ]
+            return 200, preview_rows[0], preview_rows, False, None
 
         persisted_rows = [await store.create_movement(r) for r in created_rows]
         if resolved_method == "credit_card" and inp.status == "paid":
@@ -543,7 +547,7 @@ async def _create_single_movement_internal(
         return 201, persisted_rows[0], persisted_rows, False, None
 
     record: MovementRecord = {
-        "id": generate_secure_id("mv"),
+        "id": "" if dry_run else generate_secure_id("mv"),
         "user_id": user_id,
         "space_id": space["id"],
         "date": mov_date,
@@ -564,7 +568,8 @@ async def _create_single_movement_internal(
         "fx_rate": (resolved_fx or DEFAULT_USD_COP_RATE) if is_usd else inp.fx_rate,
     }
     if dry_run:
-        return 200, record, None, False, None
+        preview: MovementRecord = {**record, "id": None}  # type: ignore[typeddict-item]
+        return 200, preview, None, False, None
 
     created = await store.create_movement(record)
     await _apply_movement_balance_effect(store, user_id, space, created, sign=1)
@@ -2360,12 +2365,38 @@ def create_api_router() -> APIRouter:
             sum(float(item["amount"]) for item in scheduled_loan_payments), 2
         )
 
+        has_usd_accounts = any(
+            str(a.get("currency", "COP")).upper() == "USD" for a in stored_accounts
+        )
+        fx_rate_used: float | None = None
+        if has_usd_accounts:
+            fx_date = current_iso_date()
+            stored_fx = await store.get_fx_rate(auth.user_id, fx_date, "USD", "COP")
+            if stored_fx is not None:
+                fx_rate_used = float(stored_fx["rate"])
+            else:
+                live_rate, _ = await fetch_live_fx_rate("USD", "COP")
+                fx_rate_used = float(live_rate)
+
+        def _acct_balance_cop(acct: AccountRecord) -> float:
+            bal = float(acct.get("balance", 0))
+            if str(acct.get("currency", "COP")).upper() == "USD":
+                return bal * (fx_rate_used or DEFAULT_USD_COP_RATE)
+            return bal
+
+        liquid_balance_by_currency: dict[str, float] = {}
+        for acct in stored_accounts:
+            cur = str(acct.get("currency", "COP")).upper()
+            liquid_balance_by_currency[cur] = round(
+                liquid_balance_by_currency.get(cur, 0.0) + float(acct.get("balance", 0)), 2
+            )
+
         total_debt = round(sum(debt_by_card.values()) + sum(debt_by_loan.values()), 2)
         savings_balance = round(
-            sum(float(a.get("balance", 0)) for a in stored_accounts if a.get("type") == "savings"),
+            sum(_acct_balance_cop(a) for a in stored_accounts if a.get("type") == "savings"),
             2,
         )
-        total_liquid_balance = round(sum(float(a.get("balance", 0)) for a in stored_accounts), 2)
+        total_liquid_balance = round(sum(_acct_balance_cop(a) for a in stored_accounts), 2)
         paid_committed = expense + saving + debt_payments
         committed = round(paid_committed + scheduled_loan_payments_total, 2)
         free_cash = round(income - committed, 2)
@@ -2413,6 +2444,8 @@ def create_api_router() -> APIRouter:
             "total_debt": total_debt,
             "savings_balance": savings_balance,
             "total_liquid_balance": total_liquid_balance,
+            "liquid_balance_by_currency": liquid_balance_by_currency,
+            "fx_rate_used": fx_rate_used,
         }
         return json_response({"ok": True, "summary": summary}, 200, rate)
 
@@ -2594,6 +2627,7 @@ def create_api_router() -> APIRouter:
         payload: dict[str, Any] = {"ok": True, "movement": created}
         if dry_run:
             payload["dry_run"] = True
+            payload["persisted"] = deduped
             payload["would_create"] = not deduped
         if deduped:
             payload["idempotent"] = True

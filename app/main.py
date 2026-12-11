@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, Response
+from pydantic import BaseModel
 
 from app.api.router import create_api_router
 from app.data.supabase_store import SupabaseStore
@@ -24,6 +25,7 @@ from app.validation.schemas import (
     AccountAdjustmentInput,
     BatchMovementsInput,
     CreateAccountInput,
+    CreateApiKeyInput,
     CreateCreditCardInput,
     CreateFxRateInput,
     CreateGoalInput,
@@ -35,6 +37,7 @@ from app.validation.schemas import (
     ListMovementsQuery,
     PayCreditCardInput,
     PayLoanInput,
+    PayRecurringInput,
     SkipRecurringInput,
     SummaryQuery,
     UpdateAccountInput,
@@ -42,18 +45,24 @@ from app.validation.schemas import (
     UpdateLoanInput,
     UpdateMovementInput,
     UpsertBudgetInput,
+    UpsertGoalInput,
+    UpsertMovementInput,
+    UpsertProfileInput,
     UpsertSpaceInput,
 )
 
 logger = logging.getLogger("goldvault-api")
 
-_OPENAPI_SCHEMA_MODELS = (
+_OPENAPI_SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     CreateMovementInput,
     BatchMovementsInput,
     UpdateMovementInput,
+    UpsertMovementInput,
     ListMovementsQuery,
     SummaryQuery,
     UpsertSpaceInput,
+    UpsertProfileInput,
+    CreateApiKeyInput,
     CreateAccountInput,
     UpdateAccountInput,
     AccountAdjustmentInput,
@@ -66,11 +75,138 @@ _OPENAPI_SCHEMA_MODELS = (
     CreateTransferInput,
     UpsertBudgetInput,
     CreateRecurringInput,
+    PayRecurringInput,
     SkipRecurringInput,
     CreateFxRateInput,
     CreateGoalInput,
+    UpsertGoalInput,
     CreateWebhookInput,
 )
+
+_REQUEST_BODY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
+    ("/api/v1/profile", "put"): UpsertProfileInput,
+    ("/api/v1/api-keys", "post"): CreateApiKeyInput,
+    ("/api/v1/spaces/{space_id}", "put"): UpsertSpaceInput,
+    ("/api/v1/accounts", "post"): CreateAccountInput,
+    ("/api/v1/accounts/{account_id}", "patch"): UpdateAccountInput,
+    ("/api/v1/accounts/{account_id}/adjustments", "post"): AccountAdjustmentInput,
+    ("/api/v1/credit-cards", "post"): CreateCreditCardInput,
+    ("/api/v1/credit-cards/{card_id}", "patch"): UpdateCreditCardInput,
+    ("/api/v1/credit-cards/{card_id}/payments", "post"): PayCreditCardInput,
+    ("/api/v1/loans", "post"): CreateLoanInput,
+    ("/api/v1/loans/{loan_id}", "patch"): UpdateLoanInput,
+    ("/api/v1/loans/{loan_id}/payments", "post"): PayLoanInput,
+    ("/api/v1/transfers", "post"): CreateTransferInput,
+    ("/api/v1/budgets", "post"): UpsertBudgetInput,
+    ("/api/v1/budgets/{budget_id}", "patch"): UpsertBudgetInput,
+    ("/api/v1/recurring", "post"): CreateRecurringInput,
+    ("/api/v1/recurring/{recurring_id}/pay", "post"): PayRecurringInput,
+    ("/api/v1/recurring/{recurring_id}/skip", "post"): SkipRecurringInput,
+    ("/api/v1/fx", "post"): CreateFxRateInput,
+    ("/api/v1/webhooks", "post"): CreateWebhookInput,
+    ("/api/v1/movements", "post"): CreateMovementInput,
+    ("/api/v1/movements/batch", "post"): BatchMovementsInput,
+    ("/api/v1/movements/{movement_id}", "patch"): UpdateMovementInput,
+    ("/api/v1/movements/{movement_id}", "put"): UpsertMovementInput,
+    ("/api/v1/goals", "post"): CreateGoalInput,
+    ("/api/v1/goals/{goal_id}", "put"): UpsertGoalInput,
+}
+
+_QUERY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
+    ("/api/v1/summary", "get"): SummaryQuery,
+    ("/api/v1/movements", "get"): ListMovementsQuery,
+}
+
+_EXTRA_QUERY_PARAMS: dict[tuple[str, str], list[dict[str, object]]] = {
+    ("/api/v1/movements", "post"): [
+        {
+            "name": "dry_run",
+            "in": "query",
+            "required": False,
+            "description": "When true, validates and previews the movement without persisting it.",
+            "schema": {"type": "boolean", "default": False},
+        }
+    ],
+    ("/api/v1/movements/batch", "post"): [
+        {
+            "name": "dry_run",
+            "in": "query",
+            "required": False,
+            "description": "When true, validates and previews all batch items without persisting.",
+            "schema": {"type": "boolean", "default": False},
+        }
+    ],
+    ("/api/v1/accounts", "get"): [
+        {"name": "space_id", "in": "query", "required": False, "schema": {"type": "string"}}
+    ],
+    ("/api/v1/credit-cards", "get"): [
+        {"name": "space_id", "in": "query", "required": False, "schema": {"type": "string"}}
+    ],
+    ("/api/v1/loans", "get"): [
+        {"name": "space_id", "in": "query", "required": False, "schema": {"type": "string"}}
+    ],
+    ("/api/v1/budgets", "get"): [
+        {"name": "space_id", "in": "query", "required": False, "schema": {"type": "string"}},
+        {
+            "name": "ym",
+            "in": "query",
+            "required": False,
+            "description": "Month or cycle YYYY-MM.",
+            "schema": {"type": "string"},
+        },
+        {
+            "name": "from",
+            "in": "query",
+            "required": False,
+            "description": "Range start date YYYY-MM-DD.",
+            "schema": {"type": "string"},
+        },
+        {
+            "name": "to",
+            "in": "query",
+            "required": False,
+            "description": "Range end date YYYY-MM-DD.",
+            "schema": {"type": "string"},
+        },
+    ],
+    ("/api/v1/recurring", "get"): [
+        {"name": "space_id", "in": "query", "required": False, "schema": {"type": "string"}}
+    ],
+    ("/api/v1/goals", "get"): [
+        {"name": "space_id", "in": "query", "required": False, "schema": {"type": "string"}}
+    ],
+    ("/api/v1/fx", "get"): [
+        {"name": "base", "in": "query", "required": False, "schema": {"type": "string", "default": "USD"}},
+        {"name": "quote", "in": "query", "required": False, "schema": {"type": "string", "default": "COP"}},
+        {
+            "name": "date",
+            "in": "query",
+            "required": False,
+            "description": "Historical or current date YYYY-MM-DD.",
+            "schema": {"type": "string"},
+        },
+    ],
+}
+
+
+def _query_params_from_model(model: type[BaseModel]) -> list[dict[str, object]]:
+    raw = model.model_json_schema(ref_template="#/components/schemas/{model}")
+    props = raw.get("properties", {})
+    required_fields = set(raw.get("required", []))
+    params: list[dict[str, object]] = []
+    if isinstance(props, dict):
+        for field_name, field_schema in props.items():
+            if not isinstance(field_schema, dict):
+                continue
+            params.append(
+                {
+                    "name": field_name,
+                    "in": "query",
+                    "required": field_name in required_fields,
+                    "schema": field_schema,
+                }
+            )
+    return params
 
 
 def create_app(
@@ -79,7 +215,7 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(
         title="GoldVault API & MCP",
-        version="2.1.0",
+        version="2.1.1",
         docs_url="/swagger",
         redoc_url=None,
         openapi_url="/openapi.json",
@@ -95,17 +231,75 @@ def create_app(
                 "GoldVault Financial Ledger API v1 & Streamable HTTP MCP Server. "
                 "Supports custom billing cycles (cycle_start_day, from/to, cycle), "
                 "carryover opening/closing balances, idempotent writes, dry_run validation, "
-                "account balances, credit card debt & installments, loans, transfers, budgets, "
-                "recurring items, FX rates, and webhooks."
+                "account balances with FX conversion, credit card debt & installments, loans, "
+                "transfers, budgets, recurring items, historical FX rates, and webhooks."
             ),
             routes=app.routes,
         )
         components = schema.setdefault("components", {})
         schemas_dict = components.setdefault("schemas", {})
+        components["securitySchemes"] = {
+            "BearerAuth": {
+                "type": "http",
+                "scheme": "bearer",
+                "bearerFormat": "gv_live_... or Supabase JWT",
+            }
+        }
+        schema["security"] = [{"BearerAuth": []}]
+
         for model in _OPENAPI_SCHEMA_MODELS:
-            schemas_dict[model.__name__] = model.model_json_schema(
-                ref_template="#/components/schemas/{model}"
-            )
+            model_schema = model.model_json_schema(ref_template="#/components/schemas/{model}")
+            defs = model_schema.pop("$defs", None)
+            if isinstance(defs, dict):
+                for def_name, def_schema in defs.items():
+                    schemas_dict[def_name] = def_schema
+            schemas_dict[model.__name__] = model_schema
+
+        paths = schema.get("paths", {})
+        if isinstance(paths, dict):
+            for path_key, path_item in paths.items():
+                if not isinstance(path_item, dict):
+                    continue
+                for method_key, operation in path_item.items():
+                    if not isinstance(operation, dict):
+                        continue
+                    op_key = (path_key, method_key.lower())
+
+                    body_model = _REQUEST_BODY_MODELS.get(op_key)
+                    if body_model is not None:
+                        operation["requestBody"] = {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": f"#/components/schemas/{body_model.__name__}"
+                                    }
+                                }
+                            },
+                        }
+
+                    existing_params = list(operation.get("parameters") or [])
+                    seen_names = {
+                        (p.get("name"), p.get("in"))
+                        for p in existing_params
+                        if isinstance(p, dict)
+                    }
+
+                    q_model = _QUERY_MODELS.get(op_key)
+                    if q_model is not None:
+                        for qp in _query_params_from_model(q_model):
+                            if (qp["name"], "query") not in seen_names:
+                                existing_params.append(qp)
+                                seen_names.add((qp["name"], "query"))
+
+                    for extra_p in _EXTRA_QUERY_PARAMS.get(op_key, []):
+                        if (extra_p["name"], "query") not in seen_names:
+                            existing_params.append(extra_p)
+                            seen_names.add((extra_p["name"], "query"))
+
+                    if existing_params:
+                        operation["parameters"] = existing_params
+
         app.openapi_schema = schema
         return schema
 

@@ -1338,6 +1338,8 @@ async def test_all_15_audit_defects_fixed() -> None:
         )
         assert dry.status_code == 200
         assert dry.json()["dry_run"] is True
+        assert dry.json()["persisted"] is False
+        assert dry.json()["movement"]["id"] is None
         bad_qs = await client.post(
             "/api/v1/movements?preview=true",
             headers=auth,
@@ -1392,8 +1394,44 @@ async def test_all_15_audit_defects_fixed() -> None:
         assert fx_2025["is_live_fallback"] is False
         assert fx_2025["rate"] != fx_2026["rate"]
 
-        # #14: /openapi.json reflects v2.1.0 and exposes request schemas
+        # #16: /openapi.json reflects v2.1.1 and declares parameters & requestBody schemas
         spec = (await client.get("/openapi.json")).json()
-        assert spec["info"]["version"] == "2.1.0"
+        assert spec["info"]["version"] == "2.1.1"
         assert "CreateMovementInput" in spec["components"]["schemas"]
         assert "SummaryQuery" in spec["components"]["schemas"]
+        summary_params = {
+            p["name"] for p in spec["paths"]["/api/v1/summary"]["get"].get("parameters", [])
+        }
+        assert {"from", "to", "cycle", "ym", "space_id"}.issubset(summary_params)
+        mov_post = spec["paths"]["/api/v1/movements"]["post"]
+        assert (
+            mov_post["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+            == "#/components/schemas/CreateMovementInput"
+        )
+
+        # #17: total_liquid_balance converts USD accounts to COP using FX rate
+        await client.post(
+            "/api/v1/fx",
+            headers=auth,
+            json={"date": "2026-12-11", "base": "USD", "quote": "COP", "rate": 4000.0, "source": "test"},
+        )
+        await client.post(
+            "/api/v1/accounts",
+            headers=auth,
+            json={"name": "Nu Bank", "type": "bank", "currency": "COP", "balance": 50000},
+        )
+        await client.post(
+            "/api/v1/accounts",
+            headers=auth,
+            json={"name": "Morse USD", "type": "wallet", "currency": "USD", "balance": 10.0},
+        )
+        liq_sum = (await client.get("/api/v1/summary?cycle=2026-12", headers=auth)).json()["summary"]
+        assert liq_sum["liquid_balance_by_currency"]["COP"] >= 50000
+        assert liq_sum["liquid_balance_by_currency"]["USD"] == 20.5
+        assert liq_sum["fx_rate_used"] is not None
+        expected_cop = round(
+            liq_sum["liquid_balance_by_currency"]["COP"]
+            + liq_sum["liquid_balance_by_currency"]["USD"] * liq_sum["fx_rate_used"],
+            2,
+        )
+        assert liq_sum["total_liquid_balance"] == expected_cop
