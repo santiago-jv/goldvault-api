@@ -110,6 +110,9 @@ class UpdateMovementInput(StrictModel):
     def require_at_least_one_field(self) -> UpdateMovementInput:
         if not self.model_fields_set:
             raise ValueError("At least one updatable field is required")
+        for field in ("type", "status", "amount", "payment_method", "date"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
         return self
 
 
@@ -146,11 +149,17 @@ class CreateGoalInput(StrictModel):
     target: int = Field(gt=0, le=100_000_000_000)
 
 
-class UpsertProfileInput(StrictModel):
+class SyncInput(StrictModel):
+    """Legacy client metadata is accepted but never used for identity or timestamps."""
+
     id: str | None = Field(default=None, max_length=80)
     user_id: str | None = Field(default=None, max_length=80)
     updated_at: str | None = Field(default=None, max_length=60)
     created_at: str | None = Field(default=None, max_length=60)
+    deleted_at: str | None = Field(default=None, max_length=60)
+
+
+class UpsertProfileInput(SyncInput):
     webhook_token: str | None = Field(default=None, max_length=120)
     default_space_id: str | None = Field(default=None, max_length=80)
     display_name: str | None = Field(default=None, max_length=120)
@@ -162,12 +171,8 @@ class CategoryInput(StrictModel):
     icon: str = Field(max_length=16)
 
 
-class UpsertSpaceInput(StrictModel):
+class UpsertSpaceInput(SyncInput):
     # Read-only fields returned by GET /spaces are accepted and ignored for round-trip convenience
-    id: str | None = Field(default=None, max_length=80)
-    user_id: str | None = Field(default=None, max_length=80)
-    updated_at: str | None = Field(default=None, max_length=60)
-    created_at: str | None = Field(default=None, max_length=60)
     name: str = Field(min_length=1, max_length=160)
     emoji: str = Field(default="💰", max_length=16)
     categories: list[CategoryInput] = Field(max_length=100)
@@ -180,13 +185,8 @@ class UpsertSpaceInput(StrictModel):
     cycle_start_day: int | None = Field(default=None, ge=1, le=28)
 
 
-class UpsertMovementInput(StrictModel):
+class UpsertMovementInput(SyncInput):
     # Read-only metadata fields from mobile/web client sync queues are accepted and ignored
-    id: str | None = Field(default=None, max_length=80)
-    user_id: str | None = Field(default=None, max_length=80)
-    updated_at: str | None = Field(default=None, max_length=60)
-    created_at: str | None = Field(default=None, max_length=60)
-    deleted_at: str | None = Field(default=None, max_length=60)
     space_id: str = Field(pattern=SAFE_ID_RE.pattern)
     date: str = Field(pattern=ISO_DATE_RE.pattern)
     due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
@@ -208,11 +208,7 @@ class UpsertMovementInput(StrictModel):
     auto_reviewed: bool = True
 
 
-class UpsertGoalInput(StrictModel):
-    id: str | None = Field(default=None, max_length=80)
-    user_id: str | None = Field(default=None, max_length=80)
-    updated_at: str | None = Field(default=None, max_length=60)
-    created_at: str | None = Field(default=None, max_length=60)
+class UpsertGoalInput(SyncInput):
     space_id: str = Field(pattern=SAFE_ID_RE.pattern)
     name: str = Field(min_length=1, max_length=160)
     target: int = Field(ge=0, le=100_000_000_000)

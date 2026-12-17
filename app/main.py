@@ -176,8 +176,18 @@ _EXTRA_QUERY_PARAMS: dict[tuple[str, str], list[dict[str, object]]] = {
         {"name": "space_id", "in": "query", "required": False, "schema": {"type": "string"}}
     ],
     ("/api/v1/fx", "get"): [
-        {"name": "base", "in": "query", "required": False, "schema": {"type": "string", "default": "USD"}},
-        {"name": "quote", "in": "query", "required": False, "schema": {"type": "string", "default": "COP"}},
+        {
+            "name": "base",
+            "in": "query",
+            "required": False,
+            "schema": {"type": "string", "default": "USD"},
+        },
+        {
+            "name": "quote",
+            "in": "query",
+            "required": False,
+            "schema": {"type": "string", "default": "COP"},
+        },
         {
             "name": "date",
             "in": "query",
@@ -280,9 +290,7 @@ def create_app(
 
                     existing_params = list(operation.get("parameters") or [])
                     seen_names = {
-                        (p.get("name"), p.get("in"))
-                        for p in existing_params
-                        if isinstance(p, dict)
+                        (p.get("name"), p.get("in")) for p in existing_params if isinstance(p, dict)
                     }
 
                     q_model = _QUERY_MODELS.get(op_key)

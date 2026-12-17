@@ -232,7 +232,7 @@ class GoldVaultStore(Protocol):
         external_ref: str | None = None,
         updated_since: str | None = None,
         include_deleted: bool = False,
-        limit: int = 200,
+        limit: int | None = 200,
     ) -> list[MovementRecord]: ...
     async def get_movement(self, user_id: str, movement_id: str) -> MovementRecord | None: ...
     async def find_movement_by_idempotency(

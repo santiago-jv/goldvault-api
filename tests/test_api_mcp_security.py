@@ -3,12 +3,12 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 import httpx
 import pytest
 
-from app.data.supabase_store import month_date_bounds
+from app.data.supabase_store import SupabaseStore, month_date_bounds
 from app.main import create_app
 from app.security.guardrails import reset_rate_limiter_for_tests, sha256_hex
 from app.types import (
@@ -19,6 +19,8 @@ from app.types import (
     GoalRecord,
     LoanRecord,
     MovementRecord,
+    MovementStatus,
+    MovementType,
     ProfileRecord,
     PublicApiKeyRecord,
     RecurringRecord,
@@ -159,7 +161,7 @@ class InMemoryGoldVaultStore:
         external_ref: str | None = None,
         updated_since: str | None = None,
         include_deleted: bool = False,
-        limit: int = 200,
+        limit: int | None = 200,
     ) -> list[MovementRecord]:
         rows = [m for m in self.movements if m.get("user_id") == user_id]
         if not include_deleted:
@@ -1240,7 +1242,12 @@ async def test_cycle_ranges_single_movement_skip_recurring_delete_budget_and_deb
         assert del_b.json()["deleted_category"] == "Mercado"
 
 
-async def test_all_15_audit_defects_fixed() -> None:
+async def test_all_15_audit_defects_fixed(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def historical_rate(date: str, base: str, quote: str) -> tuple[float, str]:
+        assert (base, quote) == ("USD", "COP")
+        return {"2025-06-01": 4100.0, "2026-01-15": 3700.0}[date], "fixture"
+
+    monkeypatch.setattr("app.api.router.fetch_historical_fx_rate", historical_rate)
     store = create_seeded_store()
     auth = {"Authorization": f"Bearer {KEY_USER_A}"}
     async with make_client(store) as client:
@@ -1387,7 +1394,7 @@ async def test_all_15_audit_defects_fixed() -> None:
         assert cyc_with_loan["committed"] == 1036514.0
         assert cyc_with_loan["scheduled_loan_payments"][0]["due_date"] == "2027-01-08"
 
-        # #13: /fx returns real historical rates for past dates (different from today's rate)
+        # Historical requests preserve the requested date and provider rate.
         fx_2025 = (await client.get("/api/v1/fx?date=2025-06-01", headers=auth)).json()
         fx_2026 = (await client.get("/api/v1/fx?date=2026-01-15", headers=auth)).json()
         assert fx_2025["as_of"] == "2025-06-01"
@@ -1413,7 +1420,13 @@ async def test_all_15_audit_defects_fixed() -> None:
         await client.post(
             "/api/v1/fx",
             headers=auth,
-            json={"date": "2026-12-11", "base": "USD", "quote": "COP", "rate": 4000.0, "source": "test"},
+            json={
+                "date": "2026-12-11",
+                "base": "USD",
+                "quote": "COP",
+                "rate": 4000.0,
+                "source": "test",
+            },
         )
         await client.post(
             "/api/v1/accounts",
@@ -1425,7 +1438,9 @@ async def test_all_15_audit_defects_fixed() -> None:
             headers=auth,
             json={"name": "Morse USD", "type": "wallet", "currency": "USD", "balance": 10.0},
         )
-        liq_sum = (await client.get("/api/v1/summary?cycle=2026-12", headers=auth)).json()["summary"]
+        liq_sum = (await client.get("/api/v1/summary?cycle=2026-12", headers=auth)).json()[
+            "summary"
+        ]
         assert liq_sum["liquid_balance_by_currency"]["COP"] >= 50000
         assert liq_sum["liquid_balance_by_currency"]["USD"] == 20.5
         assert liq_sum["fx_rate_used"] is not None
@@ -1541,3 +1556,220 @@ async def test_all_15_audit_defects_fixed() -> None:
         emerg = next(g for g in goals_list if g["id"] == goal_id)
         assert emerg["saved"] == 500000
         assert emerg["pending_saved"] == 2000000
+
+
+async def test_mobile_put_reconciles_once_and_undo_restores_soft_deleted_rows() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    store.accounts = [
+        {
+            "id": "a",
+            "user_id": "user_a",
+            "space_id": "space_a",
+            "name": "Morse",
+            "currency": "USD",
+            "balance": 100.0,
+        }
+    ]
+    url = "/api/v1/movements/mv_mobile"
+    body = {
+        "space_id": "space_a",
+        "type": "expense",
+        "amount": 40000,
+        "date": "2026-12-11",
+        "account": "Morse",
+        "fx_rate": 4000,
+        "id": "other",
+        "user_id": "user_b",
+        "deleted_at": "2026-12-01",
+    }
+    async with make_client(store) as client:
+        assert (
+            await client.put(url, headers=auth, json={**body, "space_id": "space_b"})
+        ).status_code == 404
+        for status, balance in [
+            ("planned", 100),
+            ("pending", 100),
+            ("paid", 90),
+            ("paid", 90),
+            ("cancelled", 100),
+            ("paid", 90),
+        ]:
+            res = await client.put(url, headers=auth, json={**body, "status": status})
+            assert res.status_code == 200
+            saved = res.json()["movement"]
+            assert saved["id"] == "mv_mobile" and saved["user_id"] == "user_a"
+            assert saved["deleted_at"] is None
+            assert store.accounts[0]["balance"] == balance
+        assert (await client.patch(url, headers=auth, json={"status": None})).status_code == 400
+        assert (
+            await client.put(url, headers=auth, json={**body, "amount": 80000})
+        ).status_code == 200
+        assert store.accounts[0]["balance"] == 80
+        assert (await client.delete(url, headers=auth)).status_code == 200
+        assert store.accounts[0]["balance"] == 100
+        assert (await client.put(url, headers=auth, json=body)).status_code == 200
+        assert store.accounts[0]["balance"] == 90
+        assert store.movements[-1]["deleted_at"] is None
+
+
+async def test_usd_liabilities_and_cycle_are_reported_in_cop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("app.api.router.current_iso_date", lambda: "2026-12-15")
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    store.spaces[0]["cycle_start_day"] = 10
+    store.credit_cards = [
+        {
+            "id": "cc",
+            "user_id": "user_a",
+            "space_id": "space_a",
+            "name": "Travel",
+            "currency": "USD",
+            "current_balance": 50,
+            "statement_balance": 50,
+        }
+    ]
+    store.loans = [
+        {
+            "id": "ln",
+            "user_id": "user_a",
+            "space_id": "space_a",
+            "name": "Study",
+            "currency": "USD",
+            "principal": 100,
+            "balance": 100,
+            "term_months": 2,
+            "cuota": 50,
+            "first_due_date": "2027-01-09",
+        }
+    ]
+    store.accounts = [
+        {
+            "id": "a",
+            "user_id": "user_a",
+            "space_id": "space_a",
+            "name": "Nequi",
+            "currency": "COP",
+            "balance": 500000,
+        }
+    ]
+    async with make_client(store) as client:
+        assert (
+            await client.post(
+                "/api/v1/fx",
+                headers=auth,
+                json={"date": "2026-12-15", "base": "USD", "quote": "COP", "rate": 4000},
+            )
+        ).is_success
+        entries: list[tuple[MovementType, int, MovementStatus]] = [
+            ("income", 1000000, "paid"),
+            ("saving", 50000, "planned"),
+            ("loan_payment", 200000, "pending"),
+            ("expense", 30000, "pending"),
+        ]
+        for kind, amount, status in entries:
+            store.movements.append(
+                {
+                    "id": kind,
+                    "space_id": "space_a",
+                    "user_id": "user_a",
+                    "date": "2027-01-09",
+                    "type": kind,
+                    "amount": amount,
+                    "status": status,
+                }
+            )
+        summary = (await client.get("/api/v1/summary", headers=auth)).json()["summary"]
+        assert summary["total_debt"] == 600000
+        assert summary["scheduled_loan_payments_total"] == 200000
+        assert summary["projected_free_cash"] == 720000
+        assert summary["expense"] == 0 and summary["saving"] == 0
+        for path, amount in [("credit-cards/cc", 40000), ("loans/ln", 10)]:
+            pay = await client.post(
+                f"/api/v1/{path}/payments",
+                headers=auth,
+                json={"account": "Nequi", "amount": amount},
+            )
+            assert pay.status_code == 201 and pay.json()["movement"]["amount"] == 40000
+        assert store.accounts[0]["balance"] == 420000
+        assert store.loans[0]["balance"] == 90
+        assert store.credit_cards[0]["current_balance"] == 40
+
+
+async def test_card_preview_is_read_only() -> None:
+    store = create_seeded_store()
+    async with make_client(store) as client:
+        response = await client.post(
+            "/api/v1/movements?dry_run=true",
+            headers={"Authorization": f"Bearer {KEY_USER_A}"},
+            json={"credit_card": "Preview", "amount": 1000, "type": "expense"},
+        )
+        assert response.status_code == 200
+        assert not store.spaces[0]["credit_cards"] and not store.credit_cards
+
+
+async def test_aggregates_include_all_pages_and_only_paid_expenses() -> None:
+    store = create_seeded_store()
+    store.goals.append(
+        {"id": "g", "user_id": "user_a", "space_id": "space_a", "name": "Fund", "target": 5000}
+    )
+    for i in range(2100):
+        store.movements.append(
+            {
+                "id": str(i),
+                "user_id": "user_a",
+                "space_id": "space_a",
+                "type": "saving",
+                "goal_id": "g",
+                "date": "2026-12-10",
+                "amount": 1,
+                "status": "paid",
+            }
+        )
+    store.movements.append(
+        {
+            "id": "later",
+            "user_id": "user_a",
+            "space_id": "space_a",
+            "type": "expense",
+            "category": "Mercado",
+            "date": "2026-12-10",
+            "amount": 500,
+            "status": "planned",
+        }
+    )
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        goals = (await client.get("/api/v1/goals", headers=auth)).json()["goals"]
+        assert goals[0]["saved"] == 2100
+        summary = (await client.get("/api/v1/summary?ym=2026-12", headers=auth)).json()["summary"]
+        assert summary["saving"] == 2100 and summary["pending_expense_total"] == 500
+        following = (await client.get("/api/v1/summary?ym=2027-01", headers=auth)).json()["summary"]
+        assert following["opening_balance"] == -2100
+        budgets = (await client.get("/api/v1/budgets?ym=2026-12", headers=auth)).json()["budgets"]
+        assert budgets[0]["spent"] == 0
+
+
+async def test_supabase_paging_keeps_filters_and_respects_list_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SupabaseStore("https://example.test", "test")
+    calls: list[tuple[int, int]] = []
+
+    async def read_page(method: str, path: str) -> list[MovementRecord]:
+        query = parse_qs(path.split("?")[1])
+        assert method == "GET" and query["user_id"] == ["eq.user_a"]
+        assert query["space_id"] == ["eq.space_a"] and query["deleted_at"] == ["is.null"]
+        offset, size = int(query["offset"][0]), int(query["limit"][0])
+        calls.append((offset, size))
+        return [{"id": str(i)} for i in range(offset, min(offset + size, 1042))]
+
+    monkeypatch.setattr(store, "_request", read_page)
+    rows = await store.list_movements("user_a", space_id="space_a", limit=None)
+    assert len(rows) == 1042 and rows[-1]["id"] == "1041"
+    assert calls == [(0, 500), (500, 500), (1000, 500)]
+    calls.clear()
+    assert len(await store.list_movements("user_a", space_id="space_a", limit=510)) == 510
+    assert calls == [(0, 500), (500, 10)]

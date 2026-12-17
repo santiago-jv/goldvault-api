@@ -263,9 +263,7 @@ def _store_unavailable(rate: RateLimitDecision | None) -> Response:
     )
 
 
-async def _resolve_usd_cop_rate(
-    store: GoldVaultStore, user_id: str, ref_date: str
-) -> float:
+async def _resolve_usd_cop_rate(store: GoldVaultStore, user_id: str, ref_date: str) -> float:
     stored_fx = await store.get_fx_rate(user_id, ref_date, "USD", "COP")
     if stored_fx is not None and float(stored_fx["rate"]) > 0:
         return float(stored_fx["rate"])
@@ -507,7 +505,9 @@ async def _create_single_movement_internal(
             or (space_cards[0] if space_cards else "Tarjeta de crédito")
         )
         existing_cards = list(space_cards)
-        if not any(normalize_text(c) == normalize_text(resolved_account) for c in existing_cards):
+        if not dry_run and not any(
+            normalize_text(c) == normalize_text(resolved_account) for c in existing_cards
+        ):
             existing_cards.append(resolved_account)
             await store.upsert_space({**space, "credit_cards": existing_cards})
     else:
@@ -647,10 +647,11 @@ def create_api_router() -> APIRouter:
         auth, store, err = await _auth(request, background_tasks)
         if err or not auth or not store:
             return err or _store_unavailable(rate)
+        fx_task = _resolve_usd_cop_rate(store, auth.user_id, current_iso_date())
         core_task = asyncio.gather(
             store.list_spaces(auth.user_id),
             store.list_goals(auth.user_id),
-            store.list_movements(auth.user_id, limit=2000),
+            store.list_movements(auth.user_id, limit=None),
             store.get_profile(auth.user_id),
         )
         ledger_task = asyncio.gather(
@@ -659,15 +660,9 @@ def create_api_router() -> APIRouter:
             store.list_loans(auth.user_id),
             store.list_recurring(auth.user_id),
         )
-        spaces, goals, movements, profile = await core_task
-        accounts, credit_cards, loans, recurring = await ledger_task
-        fx_date = current_iso_date()
-        stored_fx = await store.get_fx_rate(auth.user_id, fx_date, "USD", "COP")
-        if stored_fx is not None:
-            fx_rate_usd_cop = float(stored_fx["rate"])
-        else:
-            live_rate, _ = await fetch_live_fx_rate("USD", "COP")
-            fx_rate_usd_cop = float(live_rate)
+        core, ledger, fx_rate_usd_cop = await asyncio.gather(core_task, ledger_task, fx_task)
+        spaces, goals, movements, profile = core
+        accounts, credit_cards, loans, recurring = ledger
 
         return json_response(
             {
@@ -1237,22 +1232,32 @@ def create_api_router() -> APIRouter:
 
         pay_date = parsed.date or current_iso_date()
         is_usd = parsed.currency == "USD"
-        fx_rate_val = DEFAULT_USD_COP_RATE
-        if is_usd:
-            stored_fx = await store.get_fx_rate(auth.user_id, pay_date, "USD", "COP")
-            if stored_fx:
-                fx_rate_val = float(stored_fx["rate"])
-            else:
-                fx_rate_val, _ = await fetch_live_fx_rate("USD", "COP")
+        usd_card = (card.get("currency") or "COP").upper() == "USD"
+        fx_rate_val = (
+            await _resolve_usd_cop_rate(store, auth.user_id, pay_date)
+            if is_usd or usd_card
+            else 1.0
+        )
         amount_cop = round(parsed.amount * fx_rate_val) if is_usd else round(parsed.amount)
-
-        new_current = round(max(0.0, float(card.get("current_balance", 0)) - amount_cop), 2)
-        new_statement = round(max(0.0, float(card.get("statement_balance", 0)) - amount_cop), 2)
+        card_amount = (
+            (parsed.amount if is_usd else round(amount_cop / fx_rate_val, 2))
+            if usd_card
+            else amount_cop
+        )
+        new_current = round(max(0.0, float(card.get("current_balance", 0)) - card_amount), 2)
+        new_statement = round(max(0.0, float(card.get("statement_balance", 0)) - card_amount), 2)
         saved_card = await store.upsert_credit_card(
             {**card, "current_balance": new_current, "statement_balance": new_statement}
         )
         await _adjust_account_balance_if_tracked(
-            store, auth.user_id, space, parsed.account, -amount_cop, pay_date
+            store,
+            auth.user_id,
+            space,
+            parsed.account,
+            -amount_cop,
+            pay_date,
+            delta_usd=-parsed.amount if is_usd else None,
+            fx_rate=fx_rate_val if usd_card else None,
         )
 
         # Accounting rule: credit card payment reduces debt and is NOT a new expense
@@ -1510,6 +1515,10 @@ def create_api_router() -> APIRouter:
             return json_response({"ok": False, "error": "Loan not found."}, 404, rate)
 
         pay_date = parsed.date or current_iso_date()
+        # Loan payments are entered in the loan currency. Ledger amounts are COP.
+        usd_loan = (loan.get("currency") or "COP").upper() == "USD"
+        loan_fx = await _resolve_usd_cop_rate(store, auth.user_id, pay_date) if usd_loan else None
+        amount_cop = round(parsed.amount * (loan_fx or 1))
         new_balance = round(max(0.0, float(loan.get("balance", 0)) - parsed.amount), 2)
         new_paid_count = int(loan.get("paid_count", 0)) + (0 if parsed.extra else 1)
         saved_loan = await store.upsert_loan(
@@ -1520,7 +1529,13 @@ def create_api_router() -> APIRouter:
         space = resolve_default_space(spaces, loan.get("space_id"))
         if space:
             await _adjust_account_balance_if_tracked(
-                store, auth.user_id, space, parsed.account, -parsed.amount, pay_date
+                store,
+                auth.user_id,
+                space,
+                parsed.account,
+                -amount_cop,
+                pay_date,
+                delta_usd=-parsed.amount if usd_loan else None,
             )
 
         # Accounting rule: loan payment reduces debt and is NOT a new expense
@@ -1531,7 +1546,10 @@ def create_api_router() -> APIRouter:
             "date": pay_date,
             "type": "loan_payment",
             "desc": f"{'Abono extra' if parsed.extra else 'Cuota'} préstamo {loan['name']}",
-            "amount": round(parsed.amount),
+            "amount": amount_cop,
+            "orig_currency": "USD" if usd_loan else None,
+            "orig_amount": parsed.amount if usd_loan else None,
+            "fx_rate": loan_fx,
             "category": None,
             "account": parsed.account,
             "payment_method": "account",
@@ -1673,11 +1691,12 @@ def create_api_router() -> APIRouter:
             from_date=raw_from,
             to_date=raw_to,
             movement_type="expense",
-            limit=500,
+            status="paid",
+            limit=None,
         )
         spent_by_cat: dict[str, int] = {}
         for m in rows:
-            if m.get("status") != "cancelled":
+            if m.get("status") == "paid":
                 cat = m.get("category") or "Otros"
                 spent_by_cat[cat] = spent_by_cat.get(cat, 0) + int(m.get("amount", 0))
         budgets_map = space.get("budgets") or {}
@@ -2314,13 +2333,14 @@ def create_api_router() -> APIRouter:
                 space_id=space["id"],
                 from_date=start_d,
                 to_date=end_d,
-                limit=500,
+                limit=None,
             ),
             store.list_movements(
                 auth.user_id,
                 space_id=space["id"],
                 before_date=start_d,
-                limit=2000,
+                status="paid",
+                limit=None,
             )
             if start_d
             else asyncio.sleep(0, result=[]),
@@ -2356,17 +2376,19 @@ def create_api_router() -> APIRouter:
         for m in active:
             amt = int(m.get("amount", 0))
             mtype = m.get("type")
-            mstatus = m.get("status") or "paid"
+            mstatus = m.get("status")
 
             if mstatus in {"pending", "planned"}:
                 if mtype == "income":
                     pending_income_count += 1
                     pending_income_total += amt
-                elif mtype in {"expense", "saving", "card_payment", "loan_payment"}:
+                elif mtype in {"expense", "saving"}:
                     pending_expense_count += 1
                     pending_expense_total += amt
                 continue
 
+            if mstatus != "paid":
+                continue
             if mtype == "income":
                 income += amt
             elif mtype == "saving":
@@ -2403,13 +2425,28 @@ def create_api_router() -> APIRouter:
                 }
             )
 
+        has_usd = any(
+            (item.get("currency") or "COP").upper() == "USD"
+            for item in [*stored_accounts, *stored_cards, *stored_loans]
+        )
+        fx_rate_used = (
+            await _resolve_usd_cop_rate(store, auth.user_id, current_iso_date())
+            if has_usd
+            else None
+        )
+
+        def in_cop(amount: float, currency: str | None) -> float:
+            if (currency or "COP").upper() == "USD" and fx_rate_used:
+                return round(amount * fx_rate_used, 2)
+            return round(amount, 2)
+
         debt_by_card = {
-            c["name"]: round(float(c.get("current_balance", 0)), 2)
+            c["name"]: in_cop(float(c.get("current_balance", 0)), c.get("currency"))
             for c in stored_cards
             if float(c.get("current_balance", 0)) > 0
         }
         debt_by_loan = {
-            ln["name"]: round(float(ln.get("balance", 0)), 2)
+            ln["name"]: in_cop(float(ln.get("balance", 0)), ln.get("currency"))
             for ln in stored_loans
             if float(ln.get("balance", 0)) > 0
         }
@@ -2431,30 +2468,17 @@ def create_api_router() -> APIRouter:
                         "loan_name": ln["name"],
                         "installment": row["installment"],
                         "due_date": due_d,
-                        "amount": round(float(row["amount"]), 2),
+                        "amount": in_cop(float(row["amount"]), ln.get("currency")),
                     }
                 )
         scheduled_loan_payments_total = round(
             sum(float(item["amount"]) for item in scheduled_loan_payments), 2
         )
 
-        has_usd_accounts = any(
-            str(a.get("currency", "COP")).upper() == "USD" for a in stored_accounts
-        )
-        fx_rate_used: float | None = None
-        if has_usd_accounts:
-            fx_date = current_iso_date()
-            stored_fx = await store.get_fx_rate(auth.user_id, fx_date, "USD", "COP")
-            if stored_fx is not None:
-                fx_rate_used = float(stored_fx["rate"])
-            else:
-                live_rate, _ = await fetch_live_fx_rate("USD", "COP")
-                fx_rate_used = float(live_rate)
-
-        def _acct_balance_cop(acct: AccountRecord) -> float:
+        def _acct_balance_cop_raw(acct: AccountRecord) -> float:
             bal = float(acct.get("balance", 0))
-            if str(acct.get("currency", "COP")).upper() == "USD":
-                return bal * (fx_rate_used or DEFAULT_USD_COP_RATE)
+            if str(acct.get("currency", "COP")).upper() == "USD" and fx_rate_used is not None:
+                return bal * fx_rate_used
             return bal
 
         liquid_balance_by_currency: dict[str, float] = {}
@@ -2466,10 +2490,10 @@ def create_api_router() -> APIRouter:
 
         total_debt = round(sum(debt_by_card.values()) + sum(debt_by_loan.values()), 2)
         savings_balance = round(
-            sum(_acct_balance_cop(a) for a in stored_accounts if a.get("type") == "savings"),
+            sum(_acct_balance_cop_raw(a) for a in stored_accounts if a.get("type") == "savings"),
             2,
         )
-        total_liquid_balance = round(sum(_acct_balance_cop(a) for a in stored_accounts), 2)
+        total_liquid_balance = round(sum(_acct_balance_cop_raw(a) for a in stored_accounts), 2)
         paid_committed = expense + saving + debt_payments
         committed = round(paid_committed + scheduled_loan_payments_total, 2)
         free_cash = round(income - committed, 2)
@@ -2742,7 +2766,7 @@ def create_api_router() -> APIRouter:
         if isinstance(inst, dict) and inst.get("group_id"):
             group_id = inst["group_id"]
             all_movs = await store.list_movements(
-                auth.user_id, space_id=mv.get("space_id"), limit=500
+                auth.user_id, space_id=mv.get("space_id"), limit=None
             )
             siblings = sorted(
                 [
@@ -2799,7 +2823,12 @@ def create_api_router() -> APIRouter:
                 400,
                 rate,
             )
+        spaces = await store.list_spaces(auth.user_id)
+        space = resolve_default_space(spaces, d.space_id)
+        if not space:
+            return json_response({"ok": False, "error": "Space not found."}, 404, rate)
         mov_payload: MovementRecord = {
+            "deleted_at": None,
             "id": clean_id,
             "user_id": auth.user_id,
             "space_id": d.space_id,
@@ -2822,7 +2851,31 @@ def create_api_router() -> APIRouter:
             "auto_raw": d.auto_raw,
             "auto_reviewed": d.auto_reviewed,
         }
+        before = await store.get_movement(auth.user_id, clean_id)
+        if before and before.get("space_id") != d.space_id:
+            return json_response(
+                {"ok": False, "error": "Movement belongs to another space."}, 409, rate
+            )
+        if before and all(before.get(k) == value for k, value in mov_payload.items()):
+            return json_response({"ok": True, "movement": before}, 200, rate)
+
         saved = await store.upsert_movement(mov_payload)
+        balance_fields = (
+            "amount",
+            "account",
+            "payment_method",
+            "type",
+            "status",
+            "orig_currency",
+            "orig_amount",
+            "fx_rate",
+            "date",
+        )
+        if not before or before.get("deleted_at"):
+            await _apply_movement_balance_effect(store, auth.user_id, space, saved)
+        elif any(before.get(field) != saved.get(field) for field in balance_fields):
+            await _apply_movement_balance_effect(store, auth.user_id, space, before, sign=-1)
+            await _apply_movement_balance_effect(store, auth.user_id, space, saved)
         background_tasks.add_task(
             dispatch_webhooks, store, auth.user_id, "movement.updated", dict(saved)
         )
@@ -2858,11 +2911,17 @@ def create_api_router() -> APIRouter:
         if not before_mv or before_mv.get("deleted_at"):
             return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
         patch_data = parsed.model_dump(exclude_unset=True)
+        if "amount" in patch_data and patch_data["amount"] != before_mv.get("amount"):
+            # PATCH amounts are COP. Never reuse an old USD amount after an edit.
+            patch_data.update(orig_currency=None, orig_amount=None)
         updated = await store.update_movement(auth.user_id, clean_id, patch_data)
         if not updated:
             return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
         # Reconcile tracked account / credit card balances when status, amount, or account changes
-        if any(k in patch_data for k in ("status", "amount", "account", "payment_method", "type")):
+        if any(
+            before_mv.get(k) != updated.get(k)
+            for k in ("status", "amount", "account", "payment_method", "type", "date")
+        ):
             spaces = await store.list_spaces(auth.user_id)
             space = resolve_default_space(spaces, before_mv.get("space_id"))
             if space:
@@ -2912,7 +2971,7 @@ def create_api_router() -> APIRouter:
 
         goals = await store.list_goals(auth.user_id, raw_space)
         saving_movs = await store.list_movements(
-            auth.user_id, space_id=raw_space, movement_type="saving", limit=500
+            auth.user_id, space_id=raw_space, movement_type="saving", limit=None
         )
         saved_by_goal: dict[str, int] = {}
         pending_by_goal: dict[str, int] = {}

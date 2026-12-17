@@ -255,13 +255,13 @@ class SupabaseStore:
         external_ref: str | None = None,
         updated_since: str | None = None,
         include_deleted: bool = False,
-        limit: int = 500,
+        limit: int | None = 500,
     ) -> list[MovementRecord]:
-        def build_qs(extended: bool) -> str:
+        def build_qs(extended: bool, offset: int, page_size: int) -> str:
             params: list[tuple[str, str]] = [
                 ("user_id", f"eq.{user_id}"),
                 ("select", _EXTENDED_MOVEMENT_COLS if extended else _LEGACY_MOVEMENT_COLS),
-                ("order", "date.desc,created_at.desc"),
+                ("order", "date.desc,created_at.desc,id.desc"),
             ]
             if space_id:
                 params.append(("space_id", f"eq.{space_id}"))
@@ -285,20 +285,31 @@ class SupabaseStore:
                 params.append(("updated_at", f"gte.{updated_since}"))
             if extended and not include_deleted:
                 params.append(("deleted_at", "is.null"))
-            params.append(("limit", str(limit)))
+            params.extend([("limit", str(page_size)), ("offset", str(offset))])
             return urlencode(params)
 
-        try:
-            rows: list[MovementRecord] = await self._request("GET", f"movements?{build_qs(True)}")
-            return rows
-        except RuntimeError as exc:
-            msg = str(exc)
-            if any(k in msg for k in _NEW_MOVEMENT_KEYS):
-                legacy: list[MovementRecord] = await self._request(
-                    "GET", f"movements?{build_qs(False)}"
+        # Aggregate callers request the complete history. Keep individual
+        # PostgREST requests bounded and order ties by the immutable row ID.
+        rows: list[MovementRecord] = []
+        extended = True
+        while limit is None or len(rows) < limit:
+            size = 500 if limit is None else min(500, limit - len(rows))
+            try:
+                page: list[MovementRecord] = await self._request(
+                    "GET", f"movements?{build_qs(extended, len(rows), size)}"
                 )
-                return [{**m, "payment_method": m.get("payment_method", "account")} for m in legacy]
-            raise
+            except RuntimeError as exc:
+                if not extended or not any(k in str(exc) for k in _NEW_MOVEMENT_KEYS):
+                    raise
+                extended = False
+                continue
+            if not extended:
+                for item in page:
+                    item.setdefault("payment_method", "account")
+            rows.extend(page)
+            if len(page) < size:
+                break
+        return rows
 
     async def get_movement(self, user_id: str, movement_id: str) -> MovementRecord | None:
         uid = quote(user_id, safe="")
