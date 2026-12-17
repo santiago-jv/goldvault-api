@@ -2915,18 +2915,27 @@ def create_api_router() -> APIRouter:
             auth.user_id, space_id=raw_space, movement_type="saving", limit=500
         )
         saved_by_goal: dict[str, int] = {}
+        pending_by_goal: dict[str, int] = {}
         for m in saving_movs:
             gid = m.get("goal_id")
-            if m.get("status") != "cancelled" and gid:
+            if not gid:
+                continue
+            st = m.get("status")
+            if st == "paid":
                 saved_by_goal[gid] = saved_by_goal.get(gid, 0) + int(m.get("amount", 0))
+            elif st in {"pending", "planned"}:
+                pending_by_goal[gid] = pending_by_goal.get(gid, 0) + int(m.get("amount", 0))
 
         enriched: list[dict[str, Any]] = []
         for g in goals:
             gid = g["id"]
             saved = saved_by_goal.get(gid, 0)
+            pending_saved = pending_by_goal.get(gid, 0)
             target = int(g.get("target", 0))
             pct = min(100, round((saved / target) * 100)) if target > 0 else 0
-            enriched.append({**g, "saved": saved, "progress_pct": pct})
+            enriched.append(
+                {**g, "saved": saved, "pending_saved": pending_saved, "progress_pct": pct}
+            )
 
         return json_response({"ok": True, "goals": enriched}, 200, rate)
 

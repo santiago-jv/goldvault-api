@@ -1476,3 +1476,68 @@ async def test_all_15_audit_defects_fixed() -> None:
             if a["name"] == "Morse USD"
         )
         assert morse_reverted["balance"] == 10.0
+
+        # Regression (Hallazgo 6): PUT /movements/{id} and PUT /goals/{id} accept updated_at from mobile sync queues
+        put_mov = await client.put(
+            f"/api/v1/movements/{cop_inc_id}",
+            headers=auth,
+            json={
+                "space_id": sp["id"],
+                "date": "2026-12-11",
+                "type": "income",
+                "amount": 400000,
+                "status": "pending",
+                "account": "Morse USD",
+                "updated_at": "2026-12-16T00:00:00Z",
+            },
+        )
+        assert put_mov.status_code == 200
+
+        goal_res = await client.post(
+            "/api/v1/goals",
+            headers=auth,
+            json={"space_id": sp["id"], "name": "Emergencia", "target": 10000000},
+        )
+        assert goal_res.status_code == 201
+        goal_id = goal_res.json()["goal"]["id"]
+        put_goal = await client.put(
+            f"/api/v1/goals/{goal_id}",
+            headers=auth,
+            json={
+                "space_id": sp["id"],
+                "name": "Emergencia",
+                "target": 11700000,
+                "updated_at": "2026-12-16T00:00:00Z",
+            },
+        )
+        assert put_goal.status_code == 200
+
+        # Regression (Hallazgo 3): GET /goals counts ONLY paid savings in `saved` and separates pending in `pending_saved`
+        await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={
+                "space_id": sp["id"],
+                "type": "saving",
+                "amount": 2000000,
+                "goal_id": goal_id,
+                "status": "pending",
+                "date": "2026-12-16",
+            },
+        )
+        await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={
+                "space_id": sp["id"],
+                "type": "saving",
+                "amount": 500000,
+                "goal_id": goal_id,
+                "status": "paid",
+                "date": "2026-12-16",
+            },
+        )
+        goals_list = (await client.get("/api/v1/goals", headers=auth)).json()["goals"]
+        emerg = next(g for g in goals_list if g["id"] == goal_id)
+        assert emerg["saved"] == 500000
+        assert emerg["pending_saved"] == 2000000

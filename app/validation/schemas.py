@@ -147,6 +147,12 @@ class CreateGoalInput(StrictModel):
 
 
 class UpsertProfileInput(StrictModel):
+    id: str | None = Field(default=None, max_length=80)
+    user_id: str | None = Field(default=None, max_length=80)
+    updated_at: str | None = Field(default=None, max_length=60)
+    created_at: str | None = Field(default=None, max_length=60)
+    webhook_token: str | None = Field(default=None, max_length=120)
+    default_space_id: str | None = Field(default=None, max_length=80)
     display_name: str | None = Field(default=None, max_length=120)
     avatar: str | None = Field(default=None, max_length=500)
 
@@ -175,6 +181,12 @@ class UpsertSpaceInput(StrictModel):
 
 
 class UpsertMovementInput(StrictModel):
+    # Read-only metadata fields from mobile/web client sync queues are accepted and ignored
+    id: str | None = Field(default=None, max_length=80)
+    user_id: str | None = Field(default=None, max_length=80)
+    updated_at: str | None = Field(default=None, max_length=60)
+    created_at: str | None = Field(default=None, max_length=60)
+    deleted_at: str | None = Field(default=None, max_length=60)
     space_id: str = Field(pattern=SAFE_ID_RE.pattern)
     date: str = Field(pattern=ISO_DATE_RE.pattern)
     due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
@@ -197,6 +209,10 @@ class UpsertMovementInput(StrictModel):
 
 
 class UpsertGoalInput(StrictModel):
+    id: str | None = Field(default=None, max_length=80)
+    user_id: str | None = Field(default=None, max_length=80)
+    updated_at: str | None = Field(default=None, max_length=60)
+    created_at: str | None = Field(default=None, max_length=60)
     space_id: str = Field(pattern=SAFE_ID_RE.pattern)
     name: str = Field(min_length=1, max_length=160)
     target: int = Field(ge=0, le=100_000_000_000)
