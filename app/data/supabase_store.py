@@ -525,13 +525,26 @@ class SupabaseStore:
             raise
 
     async def upsert_credit_card(self, card: CreditCardRecord) -> CreditCardRecord:
-        rows: list[CreditCardRecord] = await self._request(
-            "POST",
-            "credit_cards?on_conflict=user_id,id",
-            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
-            json_body={**card, "updated_at": _now_iso()},
-        )
-        return rows[0] if rows else card
+        payload = {**card, "updated_at": _now_iso()}
+        try:
+            rows: list[CreditCardRecord] = await self._request(
+                "POST",
+                "credit_cards?on_conflict=user_id,id",
+                extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                json_body=payload,
+            )
+            return rows[0] if rows else card
+        except RuntimeError as exc:
+            if "annual_rate" in str(exc) and payload.get("annual_rate") is None:
+                legacy_payload = {k: v for k, v in payload.items() if k != "annual_rate"}
+                rows = await self._request(
+                    "POST",
+                    "credit_cards?on_conflict=user_id,id",
+                    extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                    json_body=legacy_payload,
+                )
+                return rows[0] if rows else card
+            raise
 
     async def delete_credit_card_record(self, user_id: str, card_id_or_name: str) -> bool:
         try:

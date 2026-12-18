@@ -46,6 +46,7 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "update_account_balance",
     "adjust_account",
     "list_credit_cards",
+    "update_credit_card",
     "pay_credit_card",
     "list_loans",
     "create_loan",
@@ -229,6 +230,28 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {"space_id": {"type": "string"}},
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "update_credit_card",
+            "title": "Update Credit Card Metadata",
+            "description": "Updates credit card metadata such as limit, cut_day, due_day, minimum_payment, statement_balance, current_balance, annual_rate, or currency.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "string", "description": "Credit card ID or name"},
+                    "limit": {"type": "number"},
+                    "statement_balance": {"type": "number"},
+                    "current_balance": {"type": "number"},
+                    "minimum_payment": {"type": "number"},
+                    "cut_day": {"type": ["integer", "null"], "minimum": 1, "maximum": 31},
+                    "due_day": {"type": ["integer", "null"], "minimum": 1, "maximum": 31},
+                    "annual_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 200},
+                    "currency": {"type": "string", "enum": ["COP", "USD"]},
+                    "space_id": {"type": "string"},
+                },
                 "additionalProperties": False,
             },
         },
@@ -452,6 +475,14 @@ async def _dispatch_tool(
         space_id = args.get("space_id")
         suffix = f"?space_id={quote(str(space_id), safe='')}" if space_id else ""
         method, path = "GET", f"/api/v1/credit-cards{suffix}"
+    elif tool_name == "update_credit_card":
+        cc_id = str(args.get("id", ""))
+        payload = {k: v for k, v in args.items() if k != "id"}
+        method, path, body = (
+            "PATCH",
+            f"/api/v1/credit-cards/{quote(cc_id, safe='')}",
+            payload,
+        )
     elif tool_name == "pay_credit_card":
         cc_id = str(args.get("id", ""))
         payload = {k: v for k, v in args.items() if k != "id"}

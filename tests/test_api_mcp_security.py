@@ -581,7 +581,7 @@ async def test_public_docs_and_health_with_owasp_headers() -> None:
         assert health["ok"] is True
         assert health["runtime"] == "python-fastapi"
         assert health["auth"] == "api-key"
-        assert len(health["mcp_tools"]) == 27
+        assert len(health["mcp_tools"]) == 28
 
 
 async def test_blocks_unauthenticated_and_invalid_api_keys() -> None:
@@ -1030,13 +1030,14 @@ async def test_mcp_exposes_all_23_tools_and_dispatches_new_tools() -> None:
         )
         assert listed.status_code == 200
         names = {t["name"] for t in listed.json()["result"]["tools"]}
-        assert len(names) == 27
+        assert len(names) == 28
         for expected in (
             "get_accounts",
             "create_account",
             "update_account_balance",
             "adjust_account",
             "list_credit_cards",
+            "update_credit_card",
             "pay_credit_card",
             "list_loans",
             "create_loan",
@@ -1062,6 +1063,52 @@ async def test_mcp_exposes_all_23_tools_and_dispatches_new_tools() -> None:
         )
         assert call_accts.status_code == 200
         assert call_accts.json()["result"]["isError"] is False
+
+        call_create_card = await client.post(
+            "/mcp",
+            headers=auth,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_credit_card",
+                    "arguments": {"name": "Visa Gold"},
+                },
+            },
+        )
+        assert call_create_card.status_code == 200
+        assert call_create_card.json()["result"]["isError"] is False
+
+        call_update_card = await client.post(
+            "/mcp",
+            headers=auth,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_credit_card",
+                    "arguments": {
+                        "id": "Visa Gold",
+                        "limit": 4500000,
+                        "cut_day": 15,
+                        "due_day": 28,
+                        "minimum_payment": 180000,
+                        "annual_rate": 27.5,
+                    },
+                },
+            },
+        )
+        assert call_update_card.status_code == 200
+        assert call_update_card.json()["result"]["isError"] is False
+        cards_res = await client.get("/api/v1/credit-cards", headers=auth)
+        visa = next(c for c in cards_res.json()["credit_cards"] if c["name"] == "Visa Gold")
+        assert visa["limit"] == 4500000.0
+        assert visa["cut_day"] == 15
+        assert visa["due_day"] == 28
+        assert visa["minimum_payment"] == 180000.0
+        assert visa["annual_rate"] == 27.5
 
 
 async def test_rate_limit_and_jwt_api_key_lifecycle() -> None:

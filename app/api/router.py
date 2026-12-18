@@ -360,6 +360,7 @@ async def _find_or_materialize_card(
                 "cut_day": None,
                 "due_day": None,
                 "minimum_payment": 0.0,
+                "annual_rate": None,
                 "currency": "COP",
             }
     return None
@@ -1109,6 +1110,11 @@ def create_api_router() -> APIRouter:
         if not already_exists:
             existing_names.append(card_name)
             await store.upsert_space({**space, "credit_cards": existing_names})
+        resolved_rate = (
+            parsed.annual_rate
+            if parsed.annual_rate is not None
+            else (parsed.interest_rate if parsed.interest_rate is not None else parsed.rate)
+        )
         card_rec: CreditCardRecord = {
             "id": slugify_id("cc", card_name),
             "user_id": auth.user_id,
@@ -1119,7 +1125,8 @@ def create_api_router() -> APIRouter:
             "current_balance": 0.0,
             "cut_day": parsed.cut_day,
             "due_day": parsed.due_day,
-            "minimum_payment": 0.0,
+            "minimum_payment": float(parsed.minimum_payment or 0),
+            "annual_rate": float(resolved_rate) if resolved_rate is not None else None,
             "currency": parsed.currency,
         }
         try:
@@ -1175,6 +1182,7 @@ def create_api_router() -> APIRouter:
         if existing is None:
             return json_response({"ok": False, "error": "Credit card not found."}, 404, rate)
         updated: CreditCardRecord = {**existing}
+        fields_set = parsed.model_fields_set
         if parsed.limit is not None:
             updated["credit_limit"] = parsed.limit
         if parsed.statement_balance is not None:
@@ -1183,10 +1191,17 @@ def create_api_router() -> APIRouter:
             updated["current_balance"] = parsed.current_balance
         if parsed.minimum_payment is not None:
             updated["minimum_payment"] = parsed.minimum_payment
-        if parsed.cut_day is not None:
+        if "cut_day" in fields_set:
             updated["cut_day"] = parsed.cut_day
-        if parsed.due_day is not None:
+        if "due_day" in fields_set:
             updated["due_day"] = parsed.due_day
+        if {"annual_rate", "interest_rate", "rate"} & fields_set:
+            resolved_rate = (
+                parsed.annual_rate
+                if "annual_rate" in fields_set
+                else (parsed.interest_rate if "interest_rate" in fields_set else parsed.rate)
+            )
+            updated["annual_rate"] = float(resolved_rate) if resolved_rate is not None else None
         if parsed.currency is not None:
             updated["currency"] = parsed.currency
         saved = await store.upsert_credit_card(updated)

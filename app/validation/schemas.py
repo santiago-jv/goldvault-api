@@ -269,6 +269,10 @@ class CreateCreditCardInput(StrictModel):
     limit: float | None = Field(default=None, ge=0, le=100_000_000_000)
     cut_day: int | None = Field(default=None, ge=1, le=31)
     due_day: int | None = Field(default=None, ge=1, le=31)
+    minimum_payment: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    annual_rate: float | None = Field(default=None, ge=0, le=200)
+    interest_rate: float | None = Field(default=None, ge=0, le=200)
+    rate: float | None = Field(default=None, ge=0, le=200)
     currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
 
 
@@ -279,6 +283,9 @@ class UpdateCreditCardInput(StrictModel):
     minimum_payment: float | None = Field(default=None, ge=0, le=100_000_000_000)
     cut_day: int | None = Field(default=None, ge=1, le=31)
     due_day: int | None = Field(default=None, ge=1, le=31)
+    annual_rate: float | None = Field(default=None, ge=0, le=200)
+    interest_rate: float | None = Field(default=None, ge=0, le=200)
+    rate: float | None = Field(default=None, ge=0, le=200)
     currency: str | None = Field(default=None, pattern=CURRENCY_CODE_RE.pattern)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
 

@@ -133,6 +133,7 @@ class CreditCardRecord(TypedDict, total=False):
     cut_day: int | None
     due_day: int | None
     minimum_payment: float
+    annual_rate: float | None
     currency: str
     created_at: str
     updated_at: str

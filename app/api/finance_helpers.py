@@ -289,6 +289,7 @@ def merge_space_credit_cards(
                     "cut_day": None,
                     "due_day": None,
                     "minimum_payment": 0.0,
+                    "annual_rate": None,
                     "currency": "COP",
                 }
             )
@@ -301,6 +302,7 @@ def merge_space_credit_cards(
 
 
 def format_credit_card(rec: CreditCardRecord) -> dict[str, Any]:
+    raw_rate = rec.get("annual_rate")
     return {
         "id": rec["id"],
         "space_id": rec.get("space_id"),
@@ -311,6 +313,7 @@ def format_credit_card(rec: CreditCardRecord) -> dict[str, Any]:
         "cut_day": rec.get("cut_day"),
         "due_day": rec.get("due_day"),
         "minimum_payment": float(rec.get("minimum_payment", 0)),
+        "annual_rate": float(raw_rate) if raw_rate is not None else None,
         "currency": rec.get("currency", "COP"),
     }
 
