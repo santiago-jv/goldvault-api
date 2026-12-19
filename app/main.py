@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
 from app.api.router import create_api_router
-from app.data.supabase_store import SupabaseStore
+from app.data.supabase_store import StorePersistenceError, SupabaseStore
 from app.mcp.server import MCP_TOOL_NAMES, handle_mcp_request
 from app.security.guardrails import (
     apply_standard_headers,
@@ -35,6 +36,8 @@ from app.validation.schemas import (
     CreateTransferInput,
     CreateWebhookInput,
     ListMovementsQuery,
+    PatchBudgetInput,
+    PatchSpaceInput,
     PayCreditCardInput,
     PayLoanInput,
     PayRecurringInput,
@@ -61,6 +64,7 @@ _OPENAPI_SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     ListMovementsQuery,
     SummaryQuery,
     UpsertSpaceInput,
+    PatchSpaceInput,
     UpsertProfileInput,
     CreateApiKeyInput,
     CreateAccountInput,
@@ -87,6 +91,7 @@ _REQUEST_BODY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
     ("/api/v1/profile", "put"): UpsertProfileInput,
     ("/api/v1/api-keys", "post"): CreateApiKeyInput,
     ("/api/v1/spaces/{space_id}", "put"): UpsertSpaceInput,
+    ("/api/v1/spaces/{space_id}", "patch"): PatchSpaceInput,
     ("/api/v1/accounts", "post"): CreateAccountInput,
     ("/api/v1/accounts/{account_id}", "patch"): UpdateAccountInput,
     ("/api/v1/accounts/{account_id}/adjustments", "post"): AccountAdjustmentInput,
@@ -98,7 +103,7 @@ _REQUEST_BODY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
     ("/api/v1/loans/{loan_id}/payments", "post"): PayLoanInput,
     ("/api/v1/transfers", "post"): CreateTransferInput,
     ("/api/v1/budgets", "post"): UpsertBudgetInput,
-    ("/api/v1/budgets/{budget_id}", "patch"): UpsertBudgetInput,
+    ("/api/v1/budgets/{budget_id}", "patch"): PatchBudgetInput,
     ("/api/v1/recurring", "post"): CreateRecurringInput,
     ("/api/v1/recurring/{recurring_id}/pay", "post"): PayRecurringInput,
     ("/api/v1/recurring/{recurring_id}/skip", "post"): SkipRecurringInput,
@@ -225,7 +230,7 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(
         title="GoldVault API & MCP",
-        version="2.1.1",
+        version="2.2.0",
         docs_url="/swagger",
         redoc_url=None,
         openapi_url="/openapi.json",
@@ -240,9 +245,10 @@ def create_app(
             description=(
                 "GoldVault Financial Ledger API v1 & Streamable HTTP MCP Server. "
                 "Supports custom billing cycles (cycle_start_day, from/to, cycle), "
-                "carryover opening/closing balances, idempotent writes, dry_run validation, "
-                "account balances with FX conversion, credit card debt & installments, loans, "
-                "transfers, budgets, recurring items, historical FX rates, and webhooks."
+                "carryover opening/closing balances, idempotent atomic writes, dry_run validation, "
+                "accounts & savings pockets with annual_rate (% E.A.) yield estimates, mandatory "
+                "expense origin, credit card debt & installments, loans, transfers, budgets, "
+                "recurring items, historical FX rates, and webhooks. Agent onboarding guide: /skill.md"
             ),
             routes=app.routes,
         )
@@ -352,6 +358,11 @@ def create_app(
 
         try:
             response = await call_next(request)
+        except StorePersistenceError as exc:
+            logger.warning(
+                "[goldvault-api] Persistence error (%s): %s", exc.status_code, exc.public_message
+            )
+            return json_response({"ok": False, "error": exc.public_message}, exc.status_code, rate)
         except Exception:
             logger.exception("[goldvault-api] Unhandled server error")
             return json_response({"ok": False, "error": "Internal server error."}, 500, rate)
@@ -380,6 +391,22 @@ def create_app(
         res.headers["Cache-Control"] = "public, max-age=300"
         return res
 
+    @app.get("/skill.md", include_in_schema=False)
+    async def skill_markdown() -> Response:
+        skill_path = (
+            Path(__file__).resolve().parent.parent / "skills" / "goldvault-agent" / "SKILL.md"
+        )
+        if not skill_path.exists():
+            return PlainTextResponse("GoldVault AI Agent Skill file not found.", status_code=404)
+        content = skill_path.read_text(encoding="utf-8")
+        res = PlainTextResponse(
+            content=content,
+            status_code=200,
+            media_type="text/markdown; charset=utf-8",
+        )
+        res.headers["Cache-Control"] = "public, max-age=300"
+        return res
+
     @app.get("/health")
     @app.get("/status")
     async def health(request: Request) -> Response:
@@ -396,6 +423,8 @@ def create_app(
                 "endpoints": {
                     "docs": f"{config.origin}/docs",
                     "swagger": f"{config.origin}/swagger",
+                    "openapi": f"{config.origin}/openapi.json",
+                    "skill": f"{config.origin}/skill.md",
                     "api": f"{config.origin}/api/v1",
                     "mcp": f"{config.origin}/mcp",
                 },

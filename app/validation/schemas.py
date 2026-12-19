@@ -26,7 +26,7 @@ MovementType = Literal[
 ]
 MovementStatus = Literal["paid", "pending", "planned", "cancelled"]
 PaymentMethod = Literal["account", "credit_card"]
-AccountType = Literal["bank", "savings", "wallet", "cash"]
+AccountType = Literal["bank", "savings", "pocket", "wallet", "cash"]
 CurrencyCode = Literal["COP", "USD"]
 BudgetPeriod = Literal["cycle", "month"]
 WebhookEvent = Literal["movement.created", "movement.updated", "movement.deleted"]
@@ -86,6 +86,18 @@ class CreateMovementInput(StrictModel):
     orig_currency: str | None = Field(default=None, pattern=CURRENCY_CODE_RE.pattern)
     orig_amount: float | None = Field(default=None, gt=0, le=100_000_000)
     fx_rate: float | None = Field(default=None, gt=0, le=1_000_000)
+
+    @model_validator(mode="after")
+    def require_expense_origin(self) -> CreateMovementInput:
+        if self.type == "expense":
+            has_account = bool((self.account or "").strip())
+            has_card = bool((self.credit_card or "").strip())
+            if not (has_account or has_card):
+                raise ValueError(
+                    "Origin is required for expenses: specify account (bank, savings, pocket, "
+                    "wallet, or cash) or credit_card."
+                )
+        return self
 
 
 class BatchMovementsInput(StrictModel):
@@ -185,6 +197,23 @@ class UpsertSpaceInput(SyncInput):
     cycle_start_day: int | None = Field(default=None, ge=1, le=28)
 
 
+class PatchSpaceInput(StrictModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    emoji: str | None = Field(default=None, max_length=16)
+    categories: list[CategoryInput] | None = Field(default=None, max_length=100)
+    accounts: list[str] | None = Field(default=None, max_length=50)
+    credit_cards: list[str] | None = Field(default=None, max_length=50)
+    sources: list[str] | None = Field(default=None, max_length=50)
+    budgets: dict[str, int] | None = None
+    cycle_start_day: int | None = Field(default=None, ge=1, le=28)
+
+    @model_validator(mode="after")
+    def require_any_field(self) -> PatchSpaceInput:
+        if not self.model_fields_set:
+            raise ValueError("At least one updatable space field is required")
+        return self
+
+
 class UpsertMovementInput(SyncInput):
     # Read-only metadata fields from mobile/web client sync queues are accepted and ignored
     space_id: str = Field(pattern=SAFE_ID_RE.pattern)
@@ -206,6 +235,15 @@ class UpsertMovementInput(SyncInput):
     auto_bank: str | None = Field(default=None, max_length=60)
     auto_raw: str | None = Field(default=None, max_length=500)
     auto_reviewed: bool = True
+
+    @model_validator(mode="after")
+    def require_expense_origin(self) -> UpsertMovementInput:
+        if self.type == "expense" and not (self.account or "").strip():
+            raise ValueError(
+                "Origin is required for expenses: specify account (or credit card name "
+                "with payment_method='credit_card')."
+            )
+        return self
 
 
 class UpsertGoalInput(SyncInput):
@@ -235,16 +273,27 @@ class CreateAccountInput(StrictModel):
     type: AccountType = "bank"
     currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
     balance: float = Field(default=0.0, ge=-100_000_000_000, le=100_000_000_000)
+    annual_rate: float | None = Field(default=None, ge=0, le=100)
+    yield_rate: float | None = Field(default=None, ge=0, le=100)
     balance_as_of: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
 
 
 class UpdateAccountInput(StrictModel):
-    balance: float = Field(ge=-100_000_000_000, le=100_000_000_000)
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    balance: float | None = Field(default=None, ge=-100_000_000_000, le=100_000_000_000)
     balance_as_of: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     currency: str | None = Field(default=None, pattern=CURRENCY_CODE_RE.pattern)
     type: AccountType | None = None
+    annual_rate: float | None = Field(default=None, ge=0, le=100)
+    yield_rate: float | None = Field(default=None, ge=0, le=100)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+
+    @model_validator(mode="after")
+    def require_any_field(self) -> UpdateAccountInput:
+        if not self.model_fields_set - {"space_id"}:
+            raise ValueError("At least one updatable account field is required")
+        return self
 
 
 class AccountAdjustmentInput(StrictModel):
@@ -362,6 +411,8 @@ class CreateTransferInput(StrictModel):
     currency: CurrencyCode = "COP"
     date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     note: str | None = Field(default=None, max_length=160)
+    idempotency_key: str | None = Field(default=None, max_length=160)
+    external_ref: str | None = Field(default=None, max_length=160)
 
 
 # ── P3: Budgets, Recurring, FX & Webhooks ────────────────────────────────────
@@ -397,6 +448,10 @@ class CreateRecurringInput(StrictModel):
     def require_day_or_due_date(self) -> CreateRecurringInput:
         if self.day is None and self.due_date is None:
             raise ValueError("Either day or due_date is required")
+        if not ((self.account or "").strip() or (self.credit_card or "").strip()):
+            raise ValueError(
+                "Origin is required for recurring items: specify account or credit_card."
+            )
         return self
 
 

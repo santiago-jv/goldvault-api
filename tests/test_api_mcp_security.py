@@ -262,6 +262,15 @@ class InMemoryGoldVaultStore:
                 return True
         return False
 
+    async def hard_delete_movement(self, user_id: str, movement_id: str) -> bool:
+        before = len(self.movements)
+        self.movements = [
+            m
+            for m in self.movements
+            if not (m.get("user_id") == user_id and m.get("id") == movement_id)
+        ]
+        return len(self.movements) < before
+
     async def list_goals(self, user_id: str, space_id: str | None = None) -> list[GoalRecord]:
         return [
             g
@@ -304,6 +313,15 @@ class InMemoryGoldVaultStore:
         ]
         self.accounts.append(account)
         return account
+
+    async def delete_account_record(self, user_id: str, account_id: str) -> bool:
+        before = len(self.accounts)
+        self.accounts = [
+            a
+            for a in self.accounts
+            if not (a.get("user_id") == user_id and a.get("id") == account_id)
+        ]
+        return len(self.accounts) < before
 
     async def list_credit_cards(
         self, user_id: str, space_id: str | None = None
@@ -429,6 +447,15 @@ class InMemoryGoldVaultStore:
     async def insert_webhook(self, webhook: WebhookRecord) -> WebhookRecord:
         self.webhooks.append(webhook)
         return webhook
+
+    async def delete_webhook(self, user_id: str, webhook_id: str) -> bool:
+        before = len(self.webhooks)
+        self.webhooks = [
+            w
+            for w in self.webhooks
+            if not (w.get("user_id") == user_id and w.get("id") == webhook_id)
+        ]
+        return len(self.webhooks) < before
 
 
 def create_seeded_store() -> InMemoryGoldVaultStore:
@@ -574,6 +601,12 @@ async def test_public_docs_and_health_with_owasp_headers() -> None:
         assert docs_res.headers["x-content-type-options"] == "nosniff"
         assert docs_res.headers["x-frame-options"] == "DENY"
         assert "GoldVault API &amp; MCP" in docs_res.text
+        assert "Connect your AI agent to GoldVault" in docs_res.text
+        assert "/skill.md" in docs_res.text
+
+        skill_res = await client.get("/skill.md")
+        assert skill_res.status_code == 200
+        assert "goldvault-agent" in skill_res.text
 
         health_res = await client.get("/health")
         assert health_res.status_code == 200
@@ -581,7 +614,7 @@ async def test_public_docs_and_health_with_owasp_headers() -> None:
         assert health["ok"] is True
         assert health["runtime"] == "python-fastapi"
         assert health["auth"] == "api-key"
-        assert len(health["mcp_tools"]) == 28
+        assert len(health["mcp_tools"]) == 34
 
 
 async def test_blocks_unauthenticated_and_invalid_api_keys() -> None:
@@ -757,6 +790,7 @@ async def test_p1_idempotency_external_ref_and_batch_deduplication() -> None:
                 "type": "expense",
                 "amount": 42000,
                 "desc": "Rappi",
+                "account": "Nequi",
                 "date": "2026-12-05",
             },
         )
@@ -781,6 +815,7 @@ async def test_p1_idempotency_external_ref_and_batch_deduplication() -> None:
                         "type": "expense",
                         "amount": 42000,
                         "desc": "Rappi dup",
+                        "account": "Nequi",
                         "external_ref": "gmail:msg_123",
                         "date": "2026-12-05",
                     },
@@ -788,6 +823,7 @@ async def test_p1_idempotency_external_ref_and_batch_deduplication() -> None:
                         "type": "expense",
                         "amount": 18000,
                         "desc": "Uber",
+                        "account": "Nequi",
                         "external_ref": "gmail:msg_124",
                         "date": "2026-12-05",
                     },
@@ -1030,7 +1066,7 @@ async def test_mcp_exposes_all_23_tools_and_dispatches_new_tools() -> None:
         )
         assert listed.status_code == 200
         names = {t["name"] for t in listed.json()["result"]["tools"]}
-        assert len(names) == 28
+        assert len(names) == 34
         for expected in (
             "get_accounts",
             "create_account",
@@ -1195,7 +1231,13 @@ async def test_cycle_ranges_single_movement_skip_recurring_delete_budget_and_deb
         await client.post(
             "/api/v1/movements",
             headers=auth,
-            json={"type": "expense", "amount": 99999, "desc": "Next cycle", "date": "2026-12-10"},
+            json={
+                "type": "expense",
+                "amount": 99999,
+                "desc": "Next cycle",
+                "account": "Nequi",
+                "date": "2026-12-10",
+            },
         )
 
         # 3. GET /movements/{id} returns single movement + full installment_plan
@@ -1321,6 +1363,7 @@ async def test_all_15_audit_defects_fixed(monkeypatch: pytest.MonkeyPatch) -> No
                 "type": "expense",
                 "amount": 389907,
                 "category": "Mercado",
+                "account": "Nequi",
                 "date": "2026-11-20",
                 "status": "paid",
             },
@@ -1448,9 +1491,9 @@ async def test_all_15_audit_defects_fixed(monkeypatch: pytest.MonkeyPatch) -> No
         assert fx_2025["is_live_fallback"] is False
         assert fx_2025["rate"] != fx_2026["rate"]
 
-        # #16: /openapi.json reflects v2.1.1 and declares parameters & requestBody schemas
+        # #16: /openapi.json reflects v2.2.0 and declares parameters & requestBody schemas
         spec = (await client.get("/openapi.json")).json()
-        assert spec["info"]["version"] == "2.1.1"
+        assert spec["info"]["version"] == "2.2.0"
         assert "CreateMovementInput" in spec["components"]["schemas"]
         assert "SummaryQuery" in spec["components"]["schemas"]
         summary_params = {

@@ -47,6 +47,78 @@ _LEGACY_MOVEMENT_COLS = (
     "auto_reviewed,created_at,updated_at"
 )
 _NEW_MOVEMENT_KEYS = {"due_date", "external_ref", "idempotency_key", "installments", "deleted_at"}
+_LEGACY_DB_TYPES = {"expense", "saving", "income"}
+_LEGACY_DB_STATUSES = {"paid", "pending", "cancelled"}
+_GV_META_TYPE = "_gv_type"
+_GV_META_STATUS = "_gv_status"
+
+
+class StorePersistenceError(RuntimeError):
+    """Raised when persistence fails with a known safe status code and public message."""
+
+    def __init__(self, status_code: int, public_message: str) -> None:
+        super().__init__(public_message)
+        self.status_code = status_code
+        self.public_message = public_message
+
+
+def _is_check_constraint_error(exc: Exception) -> bool:
+    text = str(exc)
+    return (
+        "movements_type_check" in text
+        or "movements_status_check" in text
+        or '"23514"' in text
+        or 'code":"23514' in text
+        or "23514" in text
+    )
+
+
+def _pack_legacy_movement(mv: dict[str, Any]) -> dict[str, Any]:
+    """
+    Zero-downtime codec for databases whose movements CHECK constraints still only allow
+    type IN ('expense','saving','income') and status IN ('paid','pending','cancelled').
+    Encodes extended type/status inside `installments` JSONB metadata.
+    """
+    packed = dict(mv)
+    inst = packed.get("installments")
+    meta: dict[str, Any] = dict(inst) if isinstance(inst, dict) else {}
+    modified = False
+
+    mv_type = packed.get("type")
+    if isinstance(mv_type, str) and mv_type not in _LEGACY_DB_TYPES:
+        meta[_GV_META_TYPE] = mv_type
+        packed["type"] = "saving"
+        packed["goal_id"] = None
+        modified = True
+
+    mv_status = packed.get("status")
+    if isinstance(mv_status, str) and mv_status not in _LEGACY_DB_STATUSES:
+        meta[_GV_META_STATUS] = mv_status
+        packed["status"] = "pending"
+        modified = True
+
+    if modified:
+        packed["installments"] = meta
+    return packed
+
+
+def _unpack_movement(row: MovementRecord) -> MovementRecord:
+    """Restores extended type/status encoded inside `installments` JSONB metadata."""
+    inst = row.get("installments")
+    if not isinstance(inst, dict):
+        return row
+    if _GV_META_TYPE not in inst and _GV_META_STATUS not in inst:
+        return row
+    out: dict[str, Any] = dict(row)
+    cleaned_inst = dict(inst)
+    enc_type = cleaned_inst.pop(_GV_META_TYPE, None)
+    enc_status = cleaned_inst.pop(_GV_META_STATUS, None)
+    if isinstance(enc_type, str) and enc_type:
+        out["type"] = enc_type
+    if isinstance(enc_status, str) and enc_status:
+        out["status"] = enc_status
+    out["installments"] = cleaned_inst if cleaned_inst else None
+    return out  # type: ignore[return-value]
 
 
 class SupabaseStore:
@@ -276,9 +348,15 @@ class SupabaseStore:
                 params.append(("date", f"gte.{start_date}"))
                 params.append(("date", f"lte.{end_date}"))
             if movement_type:
-                params.append(("type", f"eq.{movement_type}"))
+                if movement_type in _LEGACY_DB_TYPES:
+                    params.append(("type", f"eq.{movement_type}"))
+                else:
+                    params.append(("type", f"in.({movement_type},saving)"))
             if status:
-                params.append(("status", f"eq.{status}"))
+                if status in _LEGACY_DB_STATUSES:
+                    params.append(("status", f"eq.{status}"))
+                else:
+                    params.append(("status", f"in.({status},pending)"))
             if extended and external_ref:
                 params.append(("external_ref", f"eq.{external_ref}"))
             if updated_since:
@@ -291,22 +369,39 @@ class SupabaseStore:
         # Aggregate callers request the complete history. Keep individual
         # PostgREST requests bounded and order ties by the immutable row ID.
         rows: list[MovementRecord] = []
+        raw_offset = 0
         extended = True
+        need_post_filter = bool(
+            (movement_type and movement_type not in _LEGACY_DB_TYPES)
+            or (status and status not in _LEGACY_DB_STATUSES)
+            or movement_type == "saving"
+            or status == "pending"
+        )
         while limit is None or len(rows) < limit:
-            size = 500 if limit is None else min(500, limit - len(rows))
+            size = 500 if (limit is None or need_post_filter) else min(500, limit - len(rows))
             try:
                 page: list[MovementRecord] = await self._request(
-                    "GET", f"movements?{build_qs(extended, len(rows), size)}"
+                    "GET", f"movements?{build_qs(extended, raw_offset, size)}"
                 )
             except RuntimeError as exc:
                 if not extended or not any(k in str(exc) for k in _NEW_MOVEMENT_KEYS):
                     raise
                 extended = False
+                raw_offset = 0
+                rows.clear()
                 continue
-            if not extended:
-                for item in page:
+            raw_offset += len(page)
+            for raw_item in page:
+                item = _unpack_movement(raw_item)
+                if not extended:
                     item.setdefault("payment_method", "account")
-            rows.extend(page)
+                if movement_type and item.get("type") != movement_type:
+                    continue
+                if status and item.get("status") != status:
+                    continue
+                rows.append(item)
+                if limit is not None and len(rows) >= limit:
+                    break
             if len(page) < size:
                 break
         return rows
@@ -319,14 +414,14 @@ class SupabaseStore:
                 "GET",
                 f"movements?user_id=eq.{uid}&id=eq.{mid}&select={_EXTENDED_MOVEMENT_COLS}&limit=1",
             )
-            return rows[0] if rows else None
+            return _unpack_movement(rows[0]) if rows else None
         except RuntimeError as exc:
             if any(k in str(exc) for k in _NEW_MOVEMENT_KEYS):
                 rows = await self._request(
                     "GET",
                     f"movements?user_id=eq.{uid}&id=eq.{mid}&select={_LEGACY_MOVEMENT_COLS}&limit=1",
                 )
-                return rows[0] if rows else None
+                return _unpack_movement(rows[0]) if rows else None
             raise
 
     async def find_movement_by_idempotency(
@@ -345,7 +440,7 @@ class SupabaseStore:
                     f"&select={_EXTENDED_MOVEMENT_COLS}&limit=1",
                 )
                 if rows:
-                    return rows[0]
+                    return _unpack_movement(rows[0])
             if external_ref:
                 rows = await self._request(
                     "GET",
@@ -353,7 +448,7 @@ class SupabaseStore:
                     f"&select={_EXTENDED_MOVEMENT_COLS}&limit=1",
                 )
                 if rows:
-                    return rows[0]
+                    return _unpack_movement(rows[0])
         except RuntimeError as exc:
             if any(k in str(exc) for k in ("idempotency_key", "external_ref")):
                 return None
@@ -369,7 +464,15 @@ class SupabaseStore:
                 json_body=movement,
             )
         except RuntimeError as exc:
-            if any(k in str(exc) for k in (*_NEW_MOVEMENT_KEYS, "payment_method")):
+            if _is_check_constraint_error(exc):
+                packed = _pack_legacy_movement(dict(movement))
+                rows = await self._request(
+                    "POST",
+                    "movements",
+                    extra_headers={"Prefer": "return=representation"},
+                    json_body=packed,
+                )
+            elif any(k in str(exc) for k in (*_NEW_MOVEMENT_KEYS, "payment_method")):
                 legacy_body = {
                     k: v
                     for k, v in movement.items()
@@ -385,7 +488,7 @@ class SupabaseStore:
                 raise
         if not rows:
             raise RuntimeError("Failed to persist movement record")
-        return rows[0]
+        return _unpack_movement(rows[0])
 
     async def upsert_movement(self, movement: MovementRecord) -> MovementRecord:
         payload = {**movement, "updated_at": _now_iso()}
@@ -396,8 +499,17 @@ class SupabaseStore:
                 extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
                 json_body=payload,
             )
-            return rows[0] if rows else movement
+            return _unpack_movement(rows[0]) if rows else movement
         except RuntimeError as exc:
+            if _is_check_constraint_error(exc):
+                packed = _pack_legacy_movement(dict(payload))
+                rows = await self._request(
+                    "POST",
+                    "movements?on_conflict=user_id,id",
+                    extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                    json_body=packed,
+                )
+                return _unpack_movement(rows[0]) if rows else movement
             if any(k in str(exc) for k in (*_NEW_MOVEMENT_KEYS, "payment_method")):
                 legacy_payload = {
                     k: v
@@ -410,19 +522,44 @@ class SupabaseStore:
                     extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
                     json_body=legacy_payload,
                 )
-                return rows[0] if rows else movement
+                return _unpack_movement(rows[0]) if rows else movement
             raise
 
     async def update_movement(
         self, user_id: str, movement_id: str, patch: dict[str, Any]
     ) -> MovementRecord | None:
-        rows: list[MovementRecord] = await self._request(
-            "PATCH",
-            f"movements?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(movement_id, safe='')}",
-            extra_headers={"Prefer": "return=representation"},
-            json_body={**patch, "updated_at": _now_iso()},
-        )
-        return rows[0] if rows else None
+        uid = quote(user_id, safe="")
+        mid = quote(movement_id, safe="")
+        body = {**patch, "updated_at": _now_iso()}
+        try:
+            rows: list[MovementRecord] = await self._request(
+                "PATCH",
+                f"movements?user_id=eq.{uid}&id=eq.{mid}",
+                extra_headers={"Prefer": "return=representation"},
+                json_body=body,
+            )
+            return _unpack_movement(rows[0]) if rows else None
+        except RuntimeError as exc:
+            if _is_check_constraint_error(exc):
+                existing = await self.get_movement(user_id, movement_id)
+                merged_inst: dict[str, Any] = {}
+                if existing and isinstance(existing.get("installments"), dict):
+                    merged_inst.update(existing["installments"] or {})
+                if isinstance(body.get("installments"), dict):
+                    merged_inst.update(body["installments"])
+                to_pack = {
+                    **body,
+                    "installments": merged_inst if merged_inst else body.get("installments"),
+                }
+                packed = _pack_legacy_movement(to_pack)
+                rows = await self._request(
+                    "PATCH",
+                    f"movements?user_id=eq.{uid}&id=eq.{mid}",
+                    extra_headers={"Prefer": "return=representation"},
+                    json_body=packed,
+                )
+                return _unpack_movement(rows[0]) if rows else None
+            raise
 
     async def delete_movement(self, user_id: str, movement_id: str) -> bool:
         now = _now_iso()
@@ -443,6 +580,14 @@ class SupabaseStore:
                 )
                 return len(rows) > 0
             raise
+
+    async def hard_delete_movement(self, user_id: str, movement_id: str) -> bool:
+        rows: list[dict[str, str]] = await self._request(
+            "DELETE",
+            f"movements?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(movement_id, safe='')}&select=id",
+            extra_headers={"Prefer": "return=representation"},
+        )
+        return len(rows) > 0
 
     async def list_goals(self, user_id: str, space_id: str | None = None) -> list[GoalRecord]:
         params = [
@@ -498,13 +643,45 @@ class SupabaseStore:
             raise
 
     async def upsert_account(self, account: AccountRecord) -> AccountRecord:
-        rows: list[AccountRecord] = await self._request(
-            "POST",
-            "accounts?on_conflict=user_id,id",
-            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
-            json_body={**account, "updated_at": _now_iso()},
-        )
-        return rows[0] if rows else account
+        payload = {**account, "updated_at": _now_iso()}
+        try:
+            rows: list[AccountRecord] = await self._request(
+                "POST",
+                "accounts?on_conflict=user_id,id",
+                extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                json_body=payload,
+            )
+            return rows[0] if rows else account
+        except RuntimeError as exc:
+            if "annual_rate" in str(exc):
+                if payload.get("annual_rate") is None:
+                    legacy_payload = {k: v for k, v in payload.items() if k != "annual_rate"}
+                    rows = await self._request(
+                        "POST",
+                        "accounts?on_conflict=user_id,id",
+                        extra_headers={
+                            "Prefer": "resolution=merge-duplicates,return=representation"
+                        },
+                        json_body=legacy_payload,
+                    )
+                    return rows[0] if rows else account
+                raise StorePersistenceError(
+                    422,
+                    "Database column accounts.annual_rate is missing. "
+                    "Run the latest GoldVault SQL migration.",
+                ) from exc
+            raise
+
+    async def delete_account_record(self, user_id: str, account_id: str) -> bool:
+        try:
+            rows: list[dict[str, str]] = await self._request(
+                "DELETE",
+                f"accounts?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(account_id, safe='')}&select=id",
+                extra_headers={"Prefer": "return=representation"},
+            )
+            return len(rows) > 0
+        except RuntimeError:
+            return False
 
     # ── P1: Credit Cards ─────────────────────────────────────────────────────
 
@@ -535,15 +712,23 @@ class SupabaseStore:
             )
             return rows[0] if rows else card
         except RuntimeError as exc:
-            if "annual_rate" in str(exc) and payload.get("annual_rate") is None:
-                legacy_payload = {k: v for k, v in payload.items() if k != "annual_rate"}
-                rows = await self._request(
-                    "POST",
-                    "credit_cards?on_conflict=user_id,id",
-                    extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
-                    json_body=legacy_payload,
-                )
-                return rows[0] if rows else card
+            if "annual_rate" in str(exc):
+                if payload.get("annual_rate") is None:
+                    legacy_payload = {k: v for k, v in payload.items() if k != "annual_rate"}
+                    rows = await self._request(
+                        "POST",
+                        "credit_cards?on_conflict=user_id,id",
+                        extra_headers={
+                            "Prefer": "resolution=merge-duplicates,return=representation"
+                        },
+                        json_body=legacy_payload,
+                    )
+                    return rows[0] if rows else card
+                raise StorePersistenceError(
+                    422,
+                    "Database column credit_cards.annual_rate is missing. "
+                    "Run the latest GoldVault SQL migration.",
+                ) from exc
             raise
 
     async def delete_credit_card_record(self, user_id: str, card_id_or_name: str) -> bool:
@@ -675,3 +860,11 @@ class SupabaseStore:
             json_body=webhook,
         )
         return rows[0] if rows else webhook
+
+    async def delete_webhook(self, user_id: str, webhook_id: str) -> bool:
+        rows: list[dict[str, str]] = await self._request(
+            "DELETE",
+            f"webhooks?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(webhook_id, safe='')}&select=id",
+            extra_headers={"Prefer": "return=representation"},
+        )
+        return len(rows) > 0

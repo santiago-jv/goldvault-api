@@ -241,6 +241,8 @@ def merge_space_accounts(
                     "type": "bank",
                     "currency": "COP",
                     "balance": 0.0,
+                    "annual_rate": None,
+                    "estimated_monthly_yield": None,
                     "balance_as_of": None,
                 }
             )
@@ -252,14 +254,29 @@ def merge_space_accounts(
     return merged
 
 
+def _compute_monthly_yield(balance: float, annual_rate: float | None) -> float | None:
+    if annual_rate is None:
+        return None
+    rate = float(annual_rate)
+    if rate <= 0 or balance <= 0:
+        return 0.0
+    monthly_rate = (1.0 + rate / 100.0) ** (1.0 / 12.0) - 1.0
+    return float(round(balance * monthly_rate, 2))
+
+
 def format_account(rec: AccountRecord) -> dict[str, Any]:
+    balance = float(rec.get("balance", 0))
+    raw_rate = rec.get("annual_rate")
+    annual_rate = float(raw_rate) if raw_rate is not None else None
     return {
         "id": rec["id"],
         "space_id": rec.get("space_id"),
         "name": rec["name"],
         "type": rec.get("type", "bank"),
         "currency": rec.get("currency", "COP"),
-        "balance": float(rec.get("balance", 0)),
+        "balance": balance,
+        "annual_rate": annual_rate,
+        "estimated_monthly_yield": _compute_monthly_yield(balance, annual_rate),
         "balance_as_of": rec.get("balance_as_of"),
     }
 

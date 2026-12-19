@@ -18,9 +18,11 @@ from app.types import GoldVaultStore
 from app.validation.schemas import (
     CreateAccountInput,
     CreateCreditCardInput,
+    CreateFxRateInput,
     CreateGoalInput,
     CreateLoanInput,
     CreateMovementInput,
+    CreateRecurringInput,
     CreateTransferInput,
     ListMovementsQuery,
     SummaryQuery,
@@ -31,6 +33,7 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 MCP_TOOL_NAMES: tuple[str, ...] = (
     "get_spaces",
+    "update_space",
     "get_monthly_summary",
     "list_movements",
     "create_movement",
@@ -40,25 +43,30 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "list_goals",
     "create_goal",
     "delete_goal",
-    # New P1-P3 MCP tools
+    # P1-P3 MCP tools
     "get_accounts",
     "create_account",
     "update_account_balance",
+    "delete_account",
     "adjust_account",
     "list_credit_cards",
     "update_credit_card",
     "pay_credit_card",
     "list_loans",
     "create_loan",
+    "update_loan",
     "pay_loan",
     "delete_loan",
     "create_transfer",
     "get_budgets",
     "upsert_budget",
     "list_recurring",
+    "create_recurring",
+    "skip_recurring",
     "pay_recurring",
     "delete_recurring",
     "get_fx_rate",
+    "set_fx_rate",
 )
 
 
@@ -68,18 +76,52 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "get_spaces",
             "title": "List GoldVault Spaces",
             "description": (
-                "Returns the user financial spaces, available categories, bank accounts, "
-                "credit cards, income sources, and monthly category budgets."
+                "Returns the user financial spaces, available categories, bank accounts/pockets, "
+                "credit cards, income sources, billing cycle_start_day, and category budgets."
             ),
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
         {
-            "name": "get_monthly_summary",
-            "title": "Get Monthly Financial Summary",
+            "name": "update_space",
+            "title": "Update Space Settings",
             "description": (
-                "Returns total income, expenses, savings, available balance, pending totals, "
-                "category breakdown with budget percentages, spending per bank account (by_account), "
-                "and spending per credit card (by_credit_card) for any month (YYYY-MM)."
+                "Partially updates a financial space (e.g. name, emoji, cycle_start_day, "
+                "categories, accounts, credit_cards, sources, or budgets)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["space_id"],
+                "properties": {
+                    "space_id": {"type": "string", "description": "Space ID (e.g. space_main)"},
+                    "name": {"type": "string"},
+                    "emoji": {"type": "string"},
+                    "cycle_start_day": {"type": ["integer", "null"], "minimum": 1, "maximum": 28},
+                    "categories": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "icon"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "icon": {"type": "string"},
+                            },
+                        },
+                    },
+                    "accounts": {"type": "array", "items": {"type": "string"}},
+                    "credit_cards": {"type": "array", "items": {"type": "string"}},
+                    "sources": {"type": "array", "items": {"type": "string"}},
+                    "budgets": {"type": "object"},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "get_monthly_summary",
+            "title": "Get Cycle or Monthly Financial Summary",
+            "description": (
+                "Returns income, expenses, savings, debt_payments, opening/closing balance, "
+                "projected_free_cash, savings_balance (includes savings & pockets), pockets_balance, "
+                "total_liquid_balance, total_debt, and category/account/card breakdowns for a cycle or month."
             ),
             "inputSchema": SummaryQuery.model_json_schema(),
         },
@@ -87,17 +129,18 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "list_movements",
             "title": "List Movements",
             "description": (
-                "Lists movements filtered by month (ym), type, status, payment_method, category, "
-                "account, external_ref, updated_since (incremental sync with deleted_at), or search text."
+                "Lists movements filtered by month (ym), cycle, from/to dates, type, status, "
+                "payment_method, category, account, external_ref, updated_since (incremental sync), or search text."
             ),
             "inputSchema": ListMovementsQuery.model_json_schema(),
         },
         {
             "name": "create_movement",
-            "title": "Create Movement (Idempotent)",
+            "title": "Create Movement (Idempotent & Atomic)",
             "description": (
-                "Records a new expense, income, or saving transaction in GoldVault. Supports COP/USD, "
-                "credit_card shorthand, installments splitting, and idempotency via external_ref / idempotency_key."
+                "Records a movement in GoldVault. Expenses MUST specify an origin account (bank, "
+                "savings, pocket, wallet, or cash) or credit_card. Supports COP/USD, installments, "
+                "idempotency via external_ref / idempotency_key, atomic transfer, and card_payment."
             ),
             "inputSchema": CreateMovementInput.model_json_schema(),
         },
@@ -176,8 +219,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
         # ── P1-P3 Tools ──────────────────────────────────────────────────────
         {
             "name": "get_accounts",
-            "title": "List Bank Accounts with Balances",
-            "description": "Returns all accounts with id, name, type, currency, balance, and balance_as_of.",
+            "title": "List Accounts & Savings Pockets",
+            "description": (
+                "Returns all accounts and savings pockets with id, name, type "
+                "(bank, savings, pocket, wallet, cash), currency, balance, annual_rate (% E.A.), "
+                "estimated_monthly_yield, and balance_as_of."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {"space_id": {"type": "string"}},
@@ -186,23 +233,51 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "create_account",
-            "title": "Create Account",
-            "description": "Creates a new bank, savings (e.g. Cajita), or wallet account with optional initial balance and currency.",
+            "title": "Create Account or Pocket",
+            "description": (
+                "Creates a bank, savings, pocket (bolsillo/vault with annual_rate % E.A.), "
+                "wallet, or cash account with optional initial balance and currency."
+            ),
             "inputSchema": CreateAccountInput.model_json_schema(),
         },
         {
             "name": "update_account_balance",
-            "title": "Update Account Balance",
-            "description": "Sets the real balance and balance_as_of date for an account by ID or name.",
+            "title": "Update Account or Pocket",
+            "description": (
+                "Updates an account or pocket by ID or name. Any subset of fields may be passed: "
+                "name, balance, balance_as_of, currency, type (bank/savings/pocket/wallet/cash), "
+                "and annual_rate / yield_rate (% E.A.)."
+            ),
             "inputSchema": {
                 "type": "object",
-                "required": ["id", "balance"],
+                "required": ["id"],
                 "properties": {
                     "id": {"type": "string", "description": "Account ID or name"},
+                    "name": {"type": "string"},
                     "balance": {"type": "number"},
                     "balance_as_of": {"type": "string"},
                     "currency": {"type": "string"},
-                    "type": {"type": "string", "enum": ["bank", "savings", "wallet"]},
+                    "type": {
+                        "type": "string",
+                        "enum": ["bank", "savings", "pocket", "wallet", "cash"],
+                    },
+                    "annual_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "yield_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "space_id": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "delete_account",
+            "title": "Delete Account or Pocket",
+            "description": "Deletes an account or pocket by ID or name from the user's space.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "string", "description": "Account ID or name"},
+                    "space_id": {"type": "string"},
                 },
                 "additionalProperties": False,
             },
@@ -289,6 +364,30 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": CreateLoanInput.model_json_schema(),
         },
         {
+            "name": "update_loan",
+            "title": "Update Loan",
+            "description": "Updates loan details (nullable payment_day, account, first_due_date, annual_rate, cuota, term_months, notes).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "string", "description": "Loan ID"},
+                    "name": {"type": "string"},
+                    "principal": {"type": "number"},
+                    "balance": {"type": "number"},
+                    "annual_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 200},
+                    "term_months": {"type": ["integer", "null"], "minimum": 1, "maximum": 480},
+                    "cuota": {"type": ["number", "null"]},
+                    "first_due_date": {"type": ["string", "null"]},
+                    "payment_day": {"type": ["integer", "null"], "minimum": 1, "maximum": 31},
+                    "account": {"type": ["string", "null"]},
+                    "paid_count": {"type": "integer", "minimum": 0, "maximum": 480},
+                    "notes": {"type": ["string", "null"]},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "pay_loan",
             "title": "Pay Loan Installment or Extra Prepayment",
             "description": "Records a loan payment (or extra principal prepayment) that reduces loan balance without counting as a new expense.",
@@ -341,10 +440,30 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "list_recurring",
             "title": "List Recurring Payments",
-            "description": "Lists recurring fixed expenses with next_due_date and last_paid_date.",
+            "description": "Lists recurring fixed expenses with next_due_date, last_paid_date, and skipped_yms.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"space_id": {"type": "string"}},
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "create_recurring",
+            "title": "Create Recurring Expense",
+            "description": "Creates a recurring fixed expense with required origin account or credit_card and day or due_date.",
+            "inputSchema": CreateRecurringInput.model_json_schema(),
+        },
+        {
+            "name": "skip_recurring",
+            "title": "Skip Recurring Month",
+            "description": "Skips a recurring expense for a specific month (YYYY-MM).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "ym"],
+                "properties": {
+                    "id": {"type": "string", "description": "Recurring item ID"},
+                    "ym": {"type": "string", "description": "Month to skip (YYYY-MM)"},
+                },
                 "additionalProperties": False,
             },
         },
@@ -377,7 +496,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "get_fx_rate",
             "title": "Get Exchange Rate (TRM)",
-            "description": "Returns the pinned or live FX rate for a currency pair (e.g. USD -> COP) on a given date.",
+            "description": "Returns the pinned, historical, or live FX rate for a currency pair (e.g. USD -> COP) on a given date.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -387,6 +506,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+        },
+        {
+            "name": "set_fx_rate",
+            "title": "Pin Exchange Rate (TRM)",
+            "description": "Stores a manual or official FX rate for a specific date and currency pair.",
+            "inputSchema": CreateFxRateInput.model_json_schema(),
         },
     ]
 
@@ -404,6 +529,10 @@ async def _dispatch_tool(
 
     if tool_name == "get_spaces":
         method, path = "GET", "/api/v1/spaces"
+    elif tool_name == "update_space":
+        target_space_id = str(args.get("space_id", ""))
+        patch = {k: v for k, v in args.items() if k != "space_id"}
+        method, path, body = "PATCH", f"/api/v1/spaces/{quote(target_space_id, safe='')}", patch
     elif tool_name == "get_monthly_summary":
         q = urlencode(
             {
@@ -463,6 +592,11 @@ async def _dispatch_tool(
         acc_id = str(args.get("id", ""))
         patch = {k: v for k, v in args.items() if k != "id"}
         method, path, body = "PATCH", f"/api/v1/accounts/{quote(acc_id, safe='')}", patch
+    elif tool_name == "delete_account":
+        acc_id = str(args.get("id", ""))
+        space_id = args.get("space_id")
+        suffix = f"?space_id={quote(str(space_id), safe='')}" if space_id else ""
+        method, path = "DELETE", f"/api/v1/accounts/{quote(acc_id, safe='')}{suffix}"
     elif tool_name == "adjust_account":
         acc_id = str(args.get("id", ""))
         payload = {k: v for k, v in args.items() if k != "id"}
@@ -497,6 +631,10 @@ async def _dispatch_tool(
         method, path = "GET", f"/api/v1/loans{suffix}"
     elif tool_name == "create_loan":
         method, path, body = "POST", "/api/v1/loans", args
+    elif tool_name == "update_loan":
+        loan_id = str(args.get("id", ""))
+        patch = {k: v for k, v in args.items() if k != "id"}
+        method, path, body = "PATCH", f"/api/v1/loans/{quote(loan_id, safe='')}", patch
     elif tool_name == "pay_loan":
         loan_id = str(args.get("id", ""))
         payload = {k: v for k, v in args.items() if k != "id"}
@@ -521,6 +659,12 @@ async def _dispatch_tool(
         space_id = args.get("space_id")
         suffix = f"?space_id={quote(str(space_id), safe='')}" if space_id else ""
         method, path = "GET", f"/api/v1/recurring{suffix}"
+    elif tool_name == "create_recurring":
+        method, path, body = "POST", "/api/v1/recurring", args
+    elif tool_name == "skip_recurring":
+        rec_id = str(args.get("id", ""))
+        payload = {k: v for k, v in args.items() if k != "id"}
+        method, path, body = "POST", f"/api/v1/recurring/{quote(rec_id, safe='')}/skip", payload
     elif tool_name == "pay_recurring":
         rec_id = str(args.get("id", ""))
         payload = {k: v for k, v in args.items() if k != "id"}
@@ -533,6 +677,8 @@ async def _dispatch_tool(
             {k: v for k, v in args.items() if k in {"base", "quote", "date"} and v is not None}
         )
         method, path = "GET", f"/api/v1/fx{f'?{q}' if q else ''}"
+    elif tool_name == "set_fx_rate":
+        method, path, body = "POST", "/api/v1/fx", args
     else:
         return 404, {"ok": False, "error": f"Unknown MCP tool: {tool_name}"}
 
