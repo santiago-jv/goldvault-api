@@ -634,3 +634,70 @@ async def test_three_user_isolation_and_docs_skill_mcp_parity() -> None:
         # Ensure unused AccountRecord import is exercised via typing check
         acct_typed: AccountRecord = {"id": "a", "balance": 1.0}
         assert acct_typed["id"] == "a"
+
+
+async def test_bootstrap_reflects_credit_card_and_loan_patch_metadata() -> None:
+    store = _seed_three_users()
+    auth = {"Authorization": f"Bearer {KEY_U1}"}
+    async with make_client(store) as client:
+        cc = await client.post(
+            "/api/v1/credit-cards",
+            headers=auth,
+            json={"name": "Nu Crédito"},
+        )
+        assert cc.status_code == 201
+        card_id = cc.json()["credit_card"]["id"]
+
+        patched_cc = await client.patch(
+            f"/api/v1/credit-cards/{card_id}",
+            headers=auth,
+            json={
+                "limit": 4500000,
+                "cut_day": 15,
+                "due_day": 28,
+                "minimum_payment": 180000,
+                "annual_rate": 27.5,
+            },
+        )
+        assert patched_cc.status_code == 200
+
+        ln = await client.post(
+            "/api/v1/loans",
+            headers=auth,
+            json={"name": "Libre inversión Nu", "principal": 10884808},
+        )
+        assert ln.status_code == 201
+        loan_id = ln.json()["loan"]["id"]
+
+        patched_ln = await client.patch(
+            f"/api/v1/loans/{loan_id}",
+            headers=auth,
+            json={
+                "cuota": 1036514,
+                "term_months": 12,
+                "annual_rate": 28.5,
+                "payment_day": 8,
+                "account": "CuentaA",
+                "first_due_date": "2027-01-08",
+            },
+        )
+        assert patched_ln.status_code == 200
+
+        boot = (await client.get("/api/v1/bootstrap", headers=auth)).json()
+        assert boot["ok"] is True
+        boot_card = next(c for c in boot["credit_cards"] if c["id"] == card_id)
+        assert boot_card["limit"] == 4500000.0
+        assert boot_card["cut_day"] == 15
+        assert boot_card["due_day"] == 28
+        assert boot_card["minimum_payment"] == 180000.0
+        assert boot_card["annual_rate"] == 27.5
+        # Bootstrap merges space-listed accounts just like GET /accounts
+        assert any(a["name"] == "CuentaA" for a in boot["accounts"])
+
+        boot_loan = next(item for item in boot["loans"] if item["id"] == loan_id)
+        assert boot_loan["cuota"] == 1036514.0
+        assert boot_loan["term_months"] == 12
+        assert boot_loan["annual_rate"] == 28.5
+        assert boot_loan["payment_day"] == 8
+        assert boot_loan["account"] == "CuentaA"
+        assert boot_loan["first_due_date"] == "2027-01-08"

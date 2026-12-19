@@ -880,6 +880,23 @@ def create_api_router() -> APIRouter:
         spaces, goals, movements, profile = core
         accounts, credit_cards, loans, recurring = ledger
 
+        merged_accounts: list[dict[str, Any]] = []
+        merged_cards: list[dict[str, Any]] = []
+        seen_space_ids: set[str] = set()
+        for sp in spaces:
+            sp_id = str(sp.get("id") or "")
+            seen_space_ids.add(sp_id)
+            sp_accts = [a for a in accounts if a.get("space_id") == sp_id]
+            sp_cards = [c for c in credit_cards if c.get("space_id") == sp_id]
+            merged_accounts.extend(merge_space_accounts(sp, sp_accts, auth.user_id))
+            merged_cards.extend(merge_space_credit_cards(sp, sp_cards))
+        for a in accounts:
+            if a.get("space_id") not in seen_space_ids:
+                merged_accounts.append(format_account(a))
+        for c in credit_cards:
+            if c.get("space_id") not in seen_space_ids:
+                merged_cards.append(format_credit_card(c))
+
         return json_response(
             {
                 "ok": True,
@@ -887,8 +904,8 @@ def create_api_router() -> APIRouter:
                 "goals": goals,
                 "movements": movements,
                 "profile": profile,
-                "accounts": [format_account(a) for a in accounts],
-                "credit_cards": [format_credit_card(c) for c in credit_cards],
+                "accounts": merged_accounts,
+                "credit_cards": merged_cards,
                 "loans": [enrich_loan(ln) for ln in loans],
                 "recurring": [format_recurring(r) for r in recurring],
                 "fx_rate_usd_cop": fx_rate_usd_cop,
@@ -1465,10 +1482,7 @@ def create_api_router() -> APIRouter:
             "annual_rate": float(resolved_rate) if resolved_rate is not None else None,
             "currency": parsed.currency,
         }
-        try:
-            saved_card = await store.upsert_credit_card(card_rec)
-        except Exception:
-            saved_card = card_rec
+        saved_card = await store.upsert_credit_card(card_rec)
         return json_response(
             {
                 "ok": True,
