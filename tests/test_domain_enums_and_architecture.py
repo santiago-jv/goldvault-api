@@ -401,3 +401,83 @@ async def test_audit_defects_19_22_23_24_27_28_openapi_servers_and_docs_parity()
             "/health",
         ):
             assert expected_doc_token in docs_html, f"/docs missing {expected_doc_token}"
+
+
+@pytest.mark.asyncio
+async def test_audit_defect_5_delete_space_via_rest_and_mcp_with_safety_guards() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        # Cannot delete user's only space
+        only_del = await client.delete("/api/v1/spaces/space_a", headers=auth)
+        assert only_del.status_code == 400
+
+        # Create a second empty space ("ejemplo") and delete it cleanly
+        put_res = await client.put(
+            "/api/v1/spaces/sp_ejemplo",
+            headers=auth,
+            json={
+                "name": "ejemplo",
+                "emoji": "💼",
+                "categories": [{"name": "Otros", "icon": "✨"}],
+                "accounts": ["Efectivo"],
+                "credit_cards": [],
+                "sources": ["Ingreso"],
+            },
+        )
+        assert put_res.status_code == 200
+        del_empty = await client.delete("/api/v1/spaces/sp_ejemplo", headers=auth)
+        assert del_empty.status_code == 200
+        assert del_empty.json()["deleted_id"] == "sp_ejemplo"
+
+        # Non-empty space requires ?force=true (409 without it, 200 with force=true via MCP)
+        assert (
+            await client.put(
+                "/api/v1/spaces/sp_temp",
+                headers=auth,
+                json={
+                    "name": "Temporal",
+                    "emoji": "💼",
+                    "categories": [{"name": "Otros", "icon": "✨"}],
+                    "accounts": ["Efectivo"],
+                    "credit_cards": [],
+                    "sources": ["Ingreso"],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/api/v1/movements",
+                headers=auth,
+                json={
+                    "space_id": "sp_temp",
+                    "type": "expense",
+                    "amount": 5000,
+                    "account": "Efectivo",
+                    "desc": "Cafe",
+                },
+            )
+        ).status_code == 201
+
+        blocked = await client.delete("/api/v1/spaces/sp_temp", headers=auth)
+        assert blocked.status_code == 409
+
+        mcp_del = await client.post(
+            "/mcp",
+            headers=auth,
+            json={
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "delete_space",
+                    "arguments": {"space_id": "sp_temp", "force": True},
+                },
+            },
+        )
+        assert mcp_del.status_code == 200
+        assert not mcp_del.json()["result"].get("isError")
+        remaining_ids = [
+            s["id"] for s in (await client.get("/api/v1/spaces", headers=auth)).json()["spaces"]
+        ]
+        assert remaining_ids == ["space_a"]

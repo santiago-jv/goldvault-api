@@ -143,6 +143,15 @@ _EXTRA_QUERY_PARAMS: dict[tuple[str, str], list[dict[str, object]]] = {
             "schema": {"type": "boolean", "default": False},
         }
     ],
+    ("/api/v1/spaces/{space_id}", "delete"): [
+        {
+            "name": "force",
+            "in": "query",
+            "required": False,
+            "description": "When true, deletes the space and all its child records even if non-empty.",
+            "schema": {"type": "boolean", "default": False},
+        }
+    ],
     ("/api/v1/accounts", "get"): [
         {"name": "space_id", "in": "query", "required": False, "schema": {"type": "string"}}
     ],

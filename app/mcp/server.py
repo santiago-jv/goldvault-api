@@ -42,6 +42,7 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_TOOL_NAMES: tuple[str, ...] = (
     "get_spaces",
     "update_space",
+    "delete_space",
     "get_monthly_summary",
     "list_movements",
     "create_movement",
@@ -119,6 +120,26 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "credit_cards": {"type": "array", "items": {"type": "string"}},
                     "sources": {"type": "array", "items": {"type": "string"}},
                     "budgets": {"type": "object"},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "delete_space",
+            "title": "Delete Space",
+            "description": (
+                "Deletes a financial space (cannot delete the user's only remaining space; "
+                "pass force: true if the space has active movements or non-zero balances)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["space_id"],
+                "properties": {
+                    "space_id": {"type": "string", "description": "Space ID to delete"},
+                    "force": {
+                        "type": "boolean",
+                        "description": "Set true to force deletion even when the space has data.",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -549,6 +570,10 @@ async def _dispatch_tool(
         target_space_id = str(args.get("space_id", ""))
         patch = {k: v for k, v in args.items() if k != "space_id"}
         method, path, body = "PATCH", f"/api/v1/spaces/{quote(target_space_id, safe='')}", patch
+    elif tool_name == "delete_space":
+        target_space_id = str(args.get("space_id", ""))
+        force_q = "?force=true" if args.get("force") is True else ""
+        method, path = "DELETE", f"/api/v1/spaces/{quote(target_space_id, safe='')}{force_q}"
     elif tool_name == "get_monthly_summary":
         q = urlencode(
             {

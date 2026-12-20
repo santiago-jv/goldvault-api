@@ -124,11 +124,11 @@ X-API-Key: gv_live_YOUR_API_KEY</pre>
     }}
   }}
 }}</pre>
-      <h3>Available MCP Tools (34)</h3>
+      <h3>Available MCP Tools (35)</h3>
       <table>
         <thead><tr><th>Tool</th><th>Purpose</th></tr></thead>
         <tbody>
-          <tr><td><code>get_spaces</code> / <code>update_space</code></td><td>Read or partially update spaces, categories, accounts, credit cards, budgets, and <code>cycle_start_day</code>.</td></tr>
+          <tr><td><code>get_spaces</code> / <code>update_space</code> / <code>delete_space</code></td><td>Read, partially update, or delete financial spaces, categories, accounts, credit cards, budgets, and <code>cycle_start_day</code>.</td></tr>
           <tr><td><code>get_monthly_summary</code></td><td>Cycle or calendar summary with opening/closing balance, projected free cash, <code>savings_balance</code>, <code>pockets_balance</code>, and debt.</td></tr>
           <tr><td><code>list_movements</code></td><td>Filter by <code>ym</code>, <code>cycle</code>, <code>from</code>/<code>to</code>, <code>type</code>, <code>status</code>, <code>account</code>, <code>external_ref</code>, or <code>updated_since</code>.</td></tr>
           <tr><td><code>create_movement</code></td><td>Idempotent movement creation (expenses require <code>account</code> or <code>credit_card</code>; supports USD FX, installments, <code>transfer</code>, and <code>card_payment</code>).</td></tr>
@@ -154,7 +154,7 @@ X-API-Key: gv_live_YOUR_API_KEY</pre>
         <div class="endpoint"><span class="method">GET</span><code>/bootstrap</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Full client snapshot (spaces, movements, accounts, cards, loans, FX)</p></div>
         <div class="endpoint"><span class="method">PUT</span><code>/profile</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Update display name &amp; avatar</p></div>
         <div class="endpoint"><span class="method">GET/POST/DEL</span><code>/api-keys</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">JWT-only key management: <code>/api-keys/:id/rotate</code>, <code>/api-keys/:id/revoke</code>, <code>DELETE /api-keys/:id</code></p></div>
-        <div class="endpoint"><span class="method">GET/PUT/PATCH</span><code>/spaces</code> · <code>/spaces/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Spaces, categories, accounts, cards &amp; <code>cycle_start_day</code></p></div>
+        <div class="endpoint"><span class="method">GET/PUT/PATCH/DEL</span><code>/spaces</code> · <code>/spaces/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Spaces, categories, accounts, cards, <code>cycle_start_day</code> &amp; deletion (<code>?force=true</code>)</p></div>
         <div class="endpoint"><span class="method">GET/POST/PATCH/DEL</span><code>/accounts</code> · <code>/accounts/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;"><code>bank</code>, <code>savings</code>, <code>pocket</code> (+ <code>annual_rate</code>), <code>wallet</code>, <code>cash</code></p></div>
         <div class="endpoint"><span class="method">POST</span><code>/accounts/:id/adjustments</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Atomic balance reconciliation (<code>adjustment</code>)</p></div>
         <div class="endpoint"><span class="method">GET/POST/PATCH/DEL</span><code>/credit-cards</code> · <code>/credit-cards/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Limits, APR, cut/due days, debt &amp; payments</p></div>

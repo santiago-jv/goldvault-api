@@ -362,6 +362,33 @@ class SupabaseStore:
                 return rows[0] if rows else space
             raise
 
+    async def delete_space(self, user_id: str, space_id: str) -> bool:
+        uid_q = quote(user_id, safe="")
+        sp_q = quote(space_id, safe="")
+        for child_table in (
+            "movements",
+            "goals",
+            "accounts",
+            "credit_cards",
+            "loans",
+            "recurring_items",
+        ):
+            try:
+                await self._request(
+                    "DELETE",
+                    f"{child_table}?user_id=eq.{uid_q}&space_id=eq.{sp_q}",
+                )
+            except RuntimeError as exc:
+                if "42P01" in str(exc) or "PGRST205" in str(exc):
+                    continue
+                raise
+        rows: list[dict[str, str]] = await self._request(
+            "DELETE",
+            f"spaces?user_id=eq.{uid_q}&id=eq.{sp_q}&select=id",
+            extra_headers={"Prefer": "return=representation"},
+        )
+        return len(rows) > 0
+
     async def list_movements(
         self,
         user_id: str,

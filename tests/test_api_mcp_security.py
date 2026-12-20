@@ -147,6 +147,45 @@ class InMemoryGoldVaultStore:
         self.spaces.append(space)
         return space
 
+    async def delete_space(self, user_id: str, space_id: str) -> bool:
+        before = len(self.spaces)
+        self.spaces = [
+            s for s in self.spaces if not (s.get("user_id") == user_id and s.get("id") == space_id)
+        ]
+        if len(self.spaces) == before:
+            return False
+        self.movements = [
+            m
+            for m in self.movements
+            if not (m.get("user_id") == user_id and m.get("space_id") == space_id)
+        ]
+        self.goals = [
+            g
+            for g in self.goals
+            if not (g.get("user_id") == user_id and g.get("space_id") == space_id)
+        ]
+        self.accounts = [
+            a
+            for a in self.accounts
+            if not (a.get("user_id") == user_id and a.get("space_id") == space_id)
+        ]
+        self.credit_cards = [
+            c
+            for c in self.credit_cards
+            if not (c.get("user_id") == user_id and c.get("space_id") == space_id)
+        ]
+        self.loans = [
+            ln
+            for ln in self.loans
+            if not (ln.get("user_id") == user_id and ln.get("space_id") == space_id)
+        ]
+        self.recurring = [
+            r
+            for r in self.recurring
+            if not (r.get("user_id") == user_id and r.get("space_id") == space_id)
+        ]
+        return True
+
     async def list_movements(
         self,
         user_id: str,
@@ -614,7 +653,7 @@ async def test_public_docs_and_health_with_owasp_headers() -> None:
         assert health["ok"] is True
         assert health["runtime"] == "python-fastapi"
         assert health["auth"] == "api-key"
-        assert len(health["mcp_tools"]) == 34
+        assert len(health["mcp_tools"]) == 35
 
 
 async def test_blocks_unauthenticated_and_invalid_api_keys() -> None:
@@ -1066,7 +1105,7 @@ async def test_mcp_exposes_all_23_tools_and_dispatches_new_tools() -> None:
         )
         assert listed.status_code == 200
         names = {t["name"] for t in listed.json()["result"]["tools"]}
-        assert len(names) == 34
+        assert len(names) == 35
         for expected in (
             "get_accounts",
             "create_account",
