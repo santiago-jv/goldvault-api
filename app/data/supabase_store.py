@@ -7,6 +7,12 @@ from urllib.parse import quote, urlencode
 
 import httpx
 
+from app.domain.enums import (
+    LEGACY_DB_STATUSES,
+    LEGACY_DB_TYPES,
+    MovementStatus,
+    MovementType,
+)
 from app.security.guardrails import constant_time_equal
 from app.types import (
     AccountRecord,
@@ -47,8 +53,6 @@ _LEGACY_MOVEMENT_COLS = (
     "auto_reviewed,created_at,updated_at"
 )
 _NEW_MOVEMENT_KEYS = {"due_date", "external_ref", "idempotency_key", "installments", "deleted_at"}
-_LEGACY_DB_TYPES = {"expense", "saving", "income"}
-_LEGACY_DB_STATUSES = {"paid", "pending", "cancelled"}
 _GV_META_TYPE = "_gv_type"
 _GV_META_STATUS = "_gv_status"
 
@@ -85,16 +89,16 @@ def _pack_legacy_movement(mv: dict[str, Any]) -> dict[str, Any]:
     modified = False
 
     mv_type = packed.get("type")
-    if isinstance(mv_type, str) and mv_type not in _LEGACY_DB_TYPES:
-        meta[_GV_META_TYPE] = mv_type
-        packed["type"] = "saving"
+    if isinstance(mv_type, str) and mv_type not in LEGACY_DB_TYPES:
+        meta[_GV_META_TYPE] = str(mv_type)
+        packed["type"] = MovementType.SAVING.value
         packed["goal_id"] = None
         modified = True
 
     mv_status = packed.get("status")
-    if isinstance(mv_status, str) and mv_status not in _LEGACY_DB_STATUSES:
-        meta[_GV_META_STATUS] = mv_status
-        packed["status"] = "pending"
+    if isinstance(mv_status, str) and mv_status not in LEGACY_DB_STATUSES:
+        meta[_GV_META_STATUS] = str(mv_status)
+        packed["status"] = MovementStatus.PENDING.value
         modified = True
 
     if modified:
@@ -348,15 +352,15 @@ class SupabaseStore:
                 params.append(("date", f"gte.{start_date}"))
                 params.append(("date", f"lte.{end_date}"))
             if movement_type:
-                if movement_type in _LEGACY_DB_TYPES:
+                if movement_type in LEGACY_DB_TYPES:
                     params.append(("type", f"eq.{movement_type}"))
                 else:
-                    params.append(("type", f"in.({movement_type},saving)"))
+                    params.append(("type", f"in.({movement_type},{MovementType.SAVING.value})"))
             if status:
-                if status in _LEGACY_DB_STATUSES:
+                if status in LEGACY_DB_STATUSES:
                     params.append(("status", f"eq.{status}"))
                 else:
-                    params.append(("status", f"in.({status},pending)"))
+                    params.append(("status", f"in.({status},{MovementStatus.PENDING.value})"))
             if extended and external_ref:
                 params.append(("external_ref", f"eq.{external_ref}"))
             if updated_since:
@@ -372,10 +376,10 @@ class SupabaseStore:
         raw_offset = 0
         extended = True
         need_post_filter = bool(
-            (movement_type and movement_type not in _LEGACY_DB_TYPES)
-            or (status and status not in _LEGACY_DB_STATUSES)
-            or movement_type == "saving"
-            or status == "pending"
+            (movement_type and movement_type not in LEGACY_DB_TYPES)
+            or (status and status not in LEGACY_DB_STATUSES)
+            or movement_type == MovementType.SAVING
+            or status == MovementStatus.PENDING
         )
         while limit is None or len(rows) < limit:
             size = 500 if (limit is None or need_post_filter) else min(500, limit - len(rows))

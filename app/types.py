@@ -1,21 +1,57 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, TypedDict
+from typing import Any, Protocol, TypedDict, runtime_checkable
 
-MovementType = Literal[
-    "expense",
-    "income",
-    "saving",
-    "adjustment",
-    "transfer",
-    "card_payment",
-    "loan_payment",
+from app.domain.enums import (
+    AccountType,
+    ApiScope,
+    AuthMethod,
+    BudgetPeriod,
+    CurrencyCode,
+    MovementStatus,
+    MovementType,
+    PaymentMethod,
+    WebhookEvent,
+)
+
+__all__ = [
+    "AccountRecord",
+    "AccountStore",
+    "AccountType",
+    "ApiKeyRecord",
+    "ApiScope",
+    "AuthContext",
+    "AuthMethod",
+    "AuthStore",
+    "BudgetPeriod",
+    "CategoryDict",
+    "CreditCardRecord",
+    "CreditCardStore",
+    "CurrencyCode",
+    "FxRateRecord",
+    "FxStore",
+    "GoalRecord",
+    "GoalStore",
+    "GoldVaultStore",
+    "LoanRecord",
+    "LoanStore",
+    "MovementRecord",
+    "MovementStatus",
+    "MovementStore",
+    "MovementType",
+    "PaymentMethod",
+    "ProfileRecord",
+    "ProfileStore",
+    "PublicApiKeyRecord",
+    "RecurringRecord",
+    "RecurringStore",
+    "SpaceRecord",
+    "SpaceStore",
+    "WebhookEvent",
+    "WebhookRecord",
+    "WebhookStore",
 ]
-MovementStatus = Literal["paid", "pending", "planned", "cancelled"]
-PaymentMethod = Literal["account", "credit_card"]
-AccountType = Literal["bank", "savings", "pocket", "wallet", "cash"]
-ApiScope = Literal["read", "write"]
 
 
 class ApiKeyRecord(TypedDict):
@@ -76,13 +112,13 @@ class MovementRecord(TypedDict, total=False):
     space_id: str
     date: str
     due_date: str | None
-    type: MovementType
+    type: MovementType | str
     desc: str | None
     amount: int
     category: str | None
     account: str | None
-    payment_method: PaymentMethod
-    status: MovementStatus
+    payment_method: PaymentMethod | str
+    status: MovementStatus | str
     goal_id: str | None
     source: str | None
     external_ref: str | None
@@ -114,7 +150,7 @@ class AccountRecord(TypedDict, total=False):
     user_id: str
     space_id: str
     name: str
-    type: AccountType
+    type: AccountType | str
     currency: str
     balance: float
     annual_rate: float | None
@@ -198,14 +234,18 @@ class WebhookRecord(TypedDict, total=False):
 @dataclass(frozen=True)
 class AuthContext:
     user_id: str
-    auth_method: Literal["api-key", "jwt"]
+    auth_method: AuthMethod | str
     scopes: list[str]
     raw_token: str
     key_id: str | None = None
     key_name: str | None = None
 
 
-class GoldVaultStore(Protocol):
+# ── Interface-Segregated Store Protocols (ISP) ───────────────────────────────
+
+
+@runtime_checkable
+class AuthStore(Protocol):
     async def verify_supabase_jwt(self, access_token: str) -> dict[str, str] | None: ...
     async def find_api_key_by_hash(self, key_hash: str) -> ApiKeyRecord | None: ...
     async def touch_api_key_last_used(self, key_id: str) -> None: ...
@@ -216,10 +256,22 @@ class GoldVaultStore(Protocol):
     ) -> PublicApiKeyRecord | None: ...
     async def revoke_api_key(self, user_id: str, key_id: str) -> bool: ...
     async def delete_api_key(self, user_id: str, key_id: str) -> bool: ...
+
+
+@runtime_checkable
+class ProfileStore(Protocol):
     async def get_profile(self, user_id: str) -> ProfileRecord | None: ...
     async def upsert_profile(self, profile: ProfileRecord) -> ProfileRecord: ...
+
+
+@runtime_checkable
+class SpaceStore(Protocol):
     async def list_spaces(self, user_id: str) -> list[SpaceRecord]: ...
     async def upsert_space(self, space: SpaceRecord) -> SpaceRecord: ...
+
+
+@runtime_checkable
+class MovementStore(Protocol):
     async def list_movements(
         self,
         user_id: str,
@@ -251,40 +303,80 @@ class GoldVaultStore(Protocol):
     ) -> MovementRecord | None: ...
     async def delete_movement(self, user_id: str, movement_id: str) -> bool: ...
     async def hard_delete_movement(self, user_id: str, movement_id: str) -> bool: ...
+
+
+@runtime_checkable
+class GoalStore(Protocol):
     async def list_goals(self, user_id: str, space_id: str | None = None) -> list[GoalRecord]: ...
     async def create_goal(self, goal: GoalRecord) -> GoalRecord: ...
     async def upsert_goal(self, goal: GoalRecord) -> GoalRecord: ...
     async def delete_goal(self, user_id: str, goal_id: str) -> bool: ...
-    # Accounts (P1)
+
+
+@runtime_checkable
+class AccountStore(Protocol):
     async def list_accounts(
         self, user_id: str, space_id: str | None = None
     ) -> list[AccountRecord]: ...
     async def upsert_account(self, account: AccountRecord) -> AccountRecord: ...
     async def delete_account_record(self, user_id: str, account_id: str) -> bool: ...
-    # Credit Cards (P1)
+
+
+@runtime_checkable
+class CreditCardStore(Protocol):
     async def list_credit_cards(
         self, user_id: str, space_id: str | None = None
     ) -> list[CreditCardRecord]: ...
     async def upsert_credit_card(self, card: CreditCardRecord) -> CreditCardRecord: ...
     async def delete_credit_card_record(self, user_id: str, card_id_or_name: str) -> bool: ...
-    # Loans (P2)
+
+
+@runtime_checkable
+class LoanStore(Protocol):
     async def list_loans(self, user_id: str, space_id: str | None = None) -> list[LoanRecord]: ...
     async def get_loan(self, user_id: str, loan_id: str) -> LoanRecord | None: ...
     async def upsert_loan(self, loan: LoanRecord) -> LoanRecord: ...
     async def delete_loan(self, user_id: str, loan_id: str) -> bool: ...
-    # Recurring (P3)
+
+
+@runtime_checkable
+class RecurringStore(Protocol):
     async def list_recurring(
         self, user_id: str, space_id: str | None = None
     ) -> list[RecurringRecord]: ...
     async def get_recurring(self, user_id: str, rec_id: str) -> RecurringRecord | None: ...
     async def upsert_recurring(self, item: RecurringRecord) -> RecurringRecord: ...
     async def delete_recurring(self, user_id: str, rec_id: str) -> bool: ...
-    # FX Rates (P3)
+
+
+@runtime_checkable
+class FxStore(Protocol):
     async def get_fx_rate(
         self, user_id: str, rate_date: str, base: str, quote: str
     ) -> FxRateRecord | None: ...
     async def upsert_fx_rate(self, fx: FxRateRecord) -> FxRateRecord: ...
-    # Webhooks (P3)
+
+
+@runtime_checkable
+class WebhookStore(Protocol):
     async def list_webhooks(self, user_id: str) -> list[WebhookRecord]: ...
     async def insert_webhook(self, webhook: WebhookRecord) -> WebhookRecord: ...
     async def delete_webhook(self, user_id: str, webhook_id: str) -> bool: ...
+
+
+@runtime_checkable
+class GoldVaultStore(
+    AuthStore,
+    ProfileStore,
+    SpaceStore,
+    MovementStore,
+    GoalStore,
+    AccountStore,
+    CreditCardStore,
+    LoanStore,
+    RecurringStore,
+    FxStore,
+    WebhookStore,
+    Protocol,
+):
+    """Aggregate persistence protocol composed of domain-specific store interfaces."""

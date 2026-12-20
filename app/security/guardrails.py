@@ -14,6 +14,8 @@ from typing import Any
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from app.domain.enums import APP_VERSION
+
 MAX_REQUEST_BODY_BYTES = 32 * 1024  # 32 KB strict ceiling
 DEFAULT_RATE_LIMIT_PER_MINUTE = 60
 API_KEY_PATTERN = re.compile(r"^gv_live_[A-Za-z0-9_-]{32,128}$")
@@ -81,7 +83,7 @@ def resolve_config(
 
     return ResolvedConfig(
         server_name=env.get("SERVER_NAME") or "goldvault-api",
-        version=env.get("SERVER_VERSION") or "2.2.0",
+        version=env.get("SERVER_VERSION") or APP_VERSION,
         supabase_url=(env.get("SUPABASE_URL") or "https://spjvxvmhosptezmteypm.supabase.co").rstrip(
             "/"
         ),

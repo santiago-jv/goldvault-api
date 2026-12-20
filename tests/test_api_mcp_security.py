@@ -1754,10 +1754,10 @@ async def test_usd_liabilities_and_cycle_are_reported_in_cop(
             )
         ).is_success
         entries: list[tuple[MovementType, int, MovementStatus]] = [
-            ("income", 1000000, "paid"),
-            ("saving", 50000, "planned"),
-            ("loan_payment", 200000, "pending"),
-            ("expense", 30000, "pending"),
+            (MovementType.INCOME, 1000000, MovementStatus.PAID),
+            (MovementType.SAVING, 50000, MovementStatus.PLANNED),
+            (MovementType.LOAN_PAYMENT, 200000, MovementStatus.PENDING),
+            (MovementType.EXPENSE, 30000, MovementStatus.PENDING),
         ]
         for kind, amount, status in entries:
             store.movements.append(

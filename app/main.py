@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from app.api.router import create_api_router
 from app.data.supabase_store import StorePersistenceError, SupabaseStore
+from app.domain.enums import APP_VERSION
 from app.mcp.server import MCP_TOOL_NAMES, handle_mcp_request
 from app.security.guardrails import (
     apply_standard_headers,
@@ -78,6 +79,7 @@ _OPENAPI_SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     PayLoanInput,
     CreateTransferInput,
     UpsertBudgetInput,
+    PatchBudgetInput,
     CreateRecurringInput,
     PayRecurringInput,
     SkipRecurringInput,
@@ -230,7 +232,7 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(
         title="GoldVault API & MCP",
-        version="2.2.0",
+        version=APP_VERSION,
         docs_url="/swagger",
         redoc_url=None,
         openapi_url="/openapi.json",

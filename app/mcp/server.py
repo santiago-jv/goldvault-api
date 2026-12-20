@@ -8,7 +8,14 @@ import httpx
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import Response
 
-from app.api.router import authenticate_request
+from app.api.dependencies import authenticate_request
+from app.domain.enums import (
+    AccountType,
+    ApiScope,
+    CurrencyCode,
+    MovementStatus,
+    PaymentMethod,
+)
 from app.security.guardrails import (
     RateLimitDecision,
     json_response,
@@ -160,13 +167,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "desc": {"type": ["string", "null"]},
                     "category": {"type": ["string", "null"]},
                     "account": {"type": ["string", "null"]},
-                    "payment_method": {"type": "string", "enum": ["account", "credit_card"]},
+                    "payment_method": {
+                        "type": "string",
+                        "enum": [m.value for m in PaymentMethod],
+                    },
                     "source": {"type": ["string", "null"]},
                     "external_ref": {"type": ["string", "null"]},
                     "goal_id": {"type": ["string", "null"]},
                     "status": {
                         "type": "string",
-                        "enum": ["paid", "pending", "planned", "cancelled"],
+                        "enum": [s.value for s in MovementStatus],
                     },
                 },
                 "additionalProperties": False,
@@ -259,7 +269,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "currency": {"type": "string"},
                     "type": {
                         "type": "string",
-                        "enum": ["bank", "savings", "pocket", "wallet", "cash"],
+                        "enum": [t.value for t in AccountType],
                     },
                     "annual_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
                     "yield_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
@@ -324,7 +334,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "cut_day": {"type": ["integer", "null"], "minimum": 1, "maximum": 31},
                     "due_day": {"type": ["integer", "null"], "minimum": 1, "maximum": 31},
                     "annual_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 200},
-                    "currency": {"type": "string", "enum": ["COP", "USD"]},
+                    "currency": {"type": "string", "enum": [c.value for c in CurrencyCode]},
                     "space_id": {"type": "string"},
                 },
                 "additionalProperties": False,
@@ -342,7 +352,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "amount": {"type": "number"},
                     "date": {"type": "string"},
                     "account": {"type": "string"},
-                    "currency": {"type": "string", "enum": ["COP", "USD"]},
+                    "currency": {"type": "string", "enum": [c.value for c in CurrencyCode]},
                 },
                 "additionalProperties": False,
             },
@@ -707,7 +717,7 @@ async def handle_mcp_request(
         request,
         store,
         rate,
-        required_scope="read",
+        required_scope=ApiScope.READ,
         allow_jwt=False,
         background_tasks=background_tasks,
     )

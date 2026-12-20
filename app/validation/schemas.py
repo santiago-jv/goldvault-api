@@ -2,9 +2,20 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from app.domain.enums import (
+    AccountType,
+    ApiScope,
+    BudgetPeriod,
+    CurrencyCode,
+    MovementStatus,
+    MovementType,
+    PaymentMethod,
+    WebhookEvent,
+)
 
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
 ISO_DATE_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
@@ -14,22 +25,6 @@ ISO_DATETIME_RE = re.compile(
 )
 YEAR_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
-
-MovementType = Literal[
-    "expense",
-    "income",
-    "saving",
-    "adjustment",
-    "transfer",
-    "card_payment",
-    "loan_payment",
-]
-MovementStatus = Literal["paid", "pending", "planned", "cancelled"]
-PaymentMethod = Literal["account", "credit_card"]
-AccountType = Literal["bank", "savings", "pocket", "wallet", "cash"]
-CurrencyCode = Literal["COP", "USD"]
-BudgetPeriod = Literal["cycle", "month"]
-WebhookEvent = Literal["movement.created", "movement.updated", "movement.deleted"]
 
 
 class StrictModel(BaseModel):
@@ -71,25 +66,25 @@ class CreateMovementInput(StrictModel):
     due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     type: MovementType
     amount: float = Field(gt=0, le=100_000_000_000)
-    currency: CurrencyCode = "COP"
+    currency: CurrencyCode = CurrencyCode.COP
     desc: str | None = Field(default=None, max_length=160)
     category: str | None = Field(default=None, max_length=160)
     account: str | None = Field(default=None, max_length=160)
-    payment_method: PaymentMethod = "account"
+    payment_method: PaymentMethod = PaymentMethod.ACCOUNT
     credit_card: str | None = Field(default=None, max_length=160)
     source: str | None = Field(default=None, max_length=160)
     external_ref: str | None = Field(default=None, max_length=160)
     idempotency_key: str | None = Field(default=None, max_length=160)
     installments: InstallmentsInput | None = None
     goal_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
-    status: MovementStatus = "paid"
+    status: MovementStatus = MovementStatus.PAID
     orig_currency: str | None = Field(default=None, pattern=CURRENCY_CODE_RE.pattern)
     orig_amount: float | None = Field(default=None, gt=0, le=100_000_000)
     fx_rate: float | None = Field(default=None, gt=0, le=1_000_000)
 
     @model_validator(mode="after")
     def require_expense_origin(self) -> CreateMovementInput:
-        if self.type == "expense":
+        if self.type == MovementType.EXPENSE:
             has_account = bool((self.account or "").strip())
             has_card = bool((self.credit_card or "").strip())
             if not (has_account or has_card):
@@ -224,11 +219,11 @@ class UpsertMovementInput(SyncInput):
     desc: str | None = Field(default=None, max_length=160)
     category: str | None = Field(default=None, max_length=80)
     account: str | None = Field(default=None, max_length=80)
-    payment_method: PaymentMethod = "account"
+    payment_method: PaymentMethod = PaymentMethod.ACCOUNT
     source: str | None = Field(default=None, max_length=80)
     external_ref: str | None = Field(default=None, max_length=160)
     goal_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
-    status: MovementStatus = "paid"
+    status: MovementStatus = MovementStatus.PAID
     orig_currency: str | None = Field(default=None, pattern=CURRENCY_CODE_RE.pattern)
     orig_amount: float | None = Field(default=None, gt=0, le=100_000_000)
     fx_rate: float | None = Field(default=None, gt=0, le=1_000_000)
@@ -238,7 +233,7 @@ class UpsertMovementInput(SyncInput):
 
     @model_validator(mode="after")
     def require_expense_origin(self) -> UpsertMovementInput:
-        if self.type == "expense" and not (self.account or "").strip():
+        if self.type == MovementType.EXPENSE and not (self.account or "").strip():
             raise ValueError(
                 "Origin is required for expenses: specify account (or credit card name "
                 "with payment_method='credit_card')."
@@ -253,16 +248,14 @@ class UpsertGoalInput(SyncInput):
     achieved_at: str | None = Field(default=None, max_length=40)
 
 
-def _default_scopes() -> list[Literal["read", "write"]]:
-    return ["read", "write"]
+def _default_scopes() -> list[ApiScope]:
+    return [ApiScope.READ, ApiScope.WRITE]
 
 
 class CreateApiKeyInput(StrictModel):
     name: str = Field(min_length=1, max_length=80)
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
-    scopes: list[Literal["read", "write"]] = Field(
-        default_factory=_default_scopes, min_length=1, max_length=2
-    )
+    scopes: list[ApiScope] = Field(default_factory=_default_scopes, min_length=1, max_length=2)
 
 
 # ── P1: Accounts & Balances ──────────────────────────────────────────────────
@@ -270,8 +263,8 @@ class CreateApiKeyInput(StrictModel):
 
 class CreateAccountInput(StrictModel):
     name: str = Field(min_length=1, max_length=80)
-    type: AccountType = "bank"
-    currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
+    type: AccountType = AccountType.BANK
+    currency: str = Field(default=CurrencyCode.COP, pattern=CURRENCY_CODE_RE.pattern)
     balance: float = Field(default=0.0, ge=-100_000_000_000, le=100_000_000_000)
     annual_rate: float | None = Field(default=None, ge=0, le=100)
     yield_rate: float | None = Field(default=None, ge=0, le=100)
@@ -322,7 +315,7 @@ class CreateCreditCardInput(StrictModel):
     annual_rate: float | None = Field(default=None, ge=0, le=200)
     interest_rate: float | None = Field(default=None, ge=0, le=200)
     rate: float | None = Field(default=None, ge=0, le=200)
-    currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
+    currency: str = Field(default=CurrencyCode.COP, pattern=CURRENCY_CODE_RE.pattern)
 
 
 class UpdateCreditCardInput(StrictModel):
@@ -349,7 +342,7 @@ class PayCreditCardInput(StrictModel):
     amount: float = Field(gt=0, le=100_000_000_000)
     date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     account: str = Field(min_length=1, max_length=80)
-    currency: CurrencyCode = "COP"
+    currency: CurrencyCode = CurrencyCode.COP
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
 
 
@@ -408,7 +401,7 @@ class CreateTransferInput(StrictModel):
     from_account: str = Field(min_length=1, max_length=80)
     to_account: str = Field(min_length=1, max_length=80)
     amount: float = Field(gt=0, le=100_000_000_000)
-    currency: CurrencyCode = "COP"
+    currency: CurrencyCode = CurrencyCode.COP
     date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     note: str | None = Field(default=None, max_length=160)
     idempotency_key: str | None = Field(default=None, max_length=160)
@@ -422,8 +415,8 @@ class UpsertBudgetInput(StrictModel):
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     category: str = Field(min_length=1, max_length=80)
     amount: int = Field(ge=0, le=100_000_000_000)
-    currency: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
-    period: BudgetPeriod = "month"
+    currency: str = Field(default=CurrencyCode.COP, pattern=CURRENCY_CODE_RE.pattern)
+    period: BudgetPeriod = BudgetPeriod.MONTH
     ym: str | None = Field(default=None, pattern=YEAR_MONTH_RE.pattern)
     create_category: bool = False
 
@@ -466,8 +459,8 @@ class PayRecurringInput(StrictModel):
 
 class CreateFxRateInput(StrictModel):
     date: str = Field(pattern=ISO_DATE_RE.pattern)
-    base: str = Field(default="USD", pattern=CURRENCY_CODE_RE.pattern)
-    quote: str = Field(default="COP", pattern=CURRENCY_CODE_RE.pattern)
+    base: str = Field(default=CurrencyCode.USD, pattern=CURRENCY_CODE_RE.pattern)
+    quote: str = Field(default=CurrencyCode.COP, pattern=CURRENCY_CODE_RE.pattern)
     rate: float = Field(gt=0, le=1_000_000)
     source: str = Field(default="manual", min_length=1, max_length=60)
 

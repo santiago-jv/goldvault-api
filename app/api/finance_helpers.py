@@ -8,13 +8,20 @@ from typing import Any
 
 import httpx
 
+from app.domain.enums import (
+    DEFAULT_CATEGORY_NAME,
+    AccountType,
+    CurrencyCode,
+    MovementStatus,
+    WebhookEvent,
+)
 from app.types import (
     AccountRecord,
     CreditCardRecord,
-    GoldVaultStore,
     LoanRecord,
     RecurringRecord,
     SpaceRecord,
+    WebhookStore,
 )
 
 
@@ -166,7 +173,7 @@ def build_loan_schedule(loan: LoanRecord) -> list[dict[str, Any]]:
                 "interest": interest,
                 "principal": principal_part,
                 "balance": remaining,
-                "status": "paid" if idx < paid_count else "pending",
+                "status": MovementStatus.PAID if idx < paid_count else MovementStatus.PENDING,
             }
         )
     return schedule
@@ -203,7 +210,7 @@ def enrich_loan(loan: LoanRecord) -> dict[str, Any]:
         "principal": float(loan.get("principal", 0)),
         "balance": balance,
         "outstanding": balance,
-        "currency": loan.get("currency", "COP"),
+        "currency": loan.get("currency", CurrencyCode.COP),
         "annual_rate": float(annual_rate) if annual_rate is not None else None,
         "monthly_rate_pct": monthly_rate_pct,
         "cuota": float(raw_cuota) if raw_cuota is not None else None,
@@ -238,8 +245,8 @@ def merge_space_accounts(
                     "id": slugify_id("acc", name),
                     "space_id": space["id"],
                     "name": name,
-                    "type": "bank",
-                    "currency": "COP",
+                    "type": AccountType.BANK,
+                    "currency": CurrencyCode.COP,
                     "balance": 0.0,
                     "annual_rate": None,
                     "estimated_monthly_yield": None,
@@ -272,8 +279,8 @@ def format_account(rec: AccountRecord) -> dict[str, Any]:
         "id": rec["id"],
         "space_id": rec.get("space_id"),
         "name": rec["name"],
-        "type": rec.get("type", "bank"),
-        "currency": rec.get("currency", "COP"),
+        "type": rec.get("type", AccountType.BANK),
+        "currency": rec.get("currency", CurrencyCode.COP),
         "balance": balance,
         "annual_rate": annual_rate,
         "estimated_monthly_yield": _compute_monthly_yield(balance, annual_rate),
@@ -307,7 +314,7 @@ def merge_space_credit_cards(
                     "due_day": None,
                     "minimum_payment": 0.0,
                     "annual_rate": None,
-                    "currency": "COP",
+                    "currency": CurrencyCode.COP,
                 }
             )
 
@@ -331,7 +338,7 @@ def format_credit_card(rec: CreditCardRecord) -> dict[str, Any]:
         "due_day": rec.get("due_day"),
         "minimum_payment": float(rec.get("minimum_payment", 0)),
         "annual_rate": float(raw_rate) if raw_rate is not None else None,
-        "currency": rec.get("currency", "COP"),
+        "currency": rec.get("currency", CurrencyCode.COP),
     }
 
 
@@ -344,7 +351,7 @@ def format_recurring(rec: RecurringRecord, skipped_yms: set[str] | None = None) 
         "space_id": rec.get("space_id"),
         "desc": rec["desc"],
         "amount": float(rec.get("amount", 0)),
-        "category": rec.get("category", "Otros"),
+        "category": rec.get("category", DEFAULT_CATEGORY_NAME),
         "account": rec.get("account"),
         "credit_card": rec.get("credit_card"),
         "day": int(rec.get("day", 1)),
@@ -356,7 +363,7 @@ def format_recurring(rec: RecurringRecord, skipped_yms: set[str] | None = None) 
 
 
 async def dispatch_webhooks(
-    store: GoldVaultStore, user_id: str, event: str, payload: dict[str, Any]
+    store: WebhookStore, user_id: str, event: WebhookEvent | str, payload: dict[str, Any]
 ) -> None:
     try:
         hooks = await store.list_webhooks(user_id)
