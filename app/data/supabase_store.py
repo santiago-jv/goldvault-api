@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import secrets
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -306,13 +307,30 @@ class SupabaseStore:
         return rows[0] if rows else None
 
     async def upsert_profile(self, profile: ProfileRecord) -> ProfileRecord:
-        rows: list[ProfileRecord] = await self._request(
-            "POST",
-            "profiles?on_conflict=user_id",
-            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
-            json_body={**profile, "updated_at": _now_iso()},
-        )
-        return rows[0] if rows else profile
+        payload = {**profile, "updated_at": _now_iso()}
+        try:
+            rows: list[ProfileRecord] = await self._request(
+                "POST",
+                "profiles?on_conflict=user_id",
+                extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                json_body=payload,
+            )
+            return rows[0] if rows else profile
+        except RuntimeError as exc:
+            if "email_digest_enabled" in str(exc) or "email" in str(exc):
+                fallback = {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in {"email", "email_digest_enabled"}
+                }
+                rows = await self._request(
+                    "POST",
+                    "profiles?on_conflict=user_id",
+                    extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                    json_body=fallback,
+                )
+                return rows[0] if rows else profile
+            raise
 
     async def list_spaces(self, user_id: str) -> list[SpaceRecord]:
         uid = quote(user_id, safe="")
@@ -962,3 +980,60 @@ class SupabaseStore:
             extra_headers={"Prefer": "return=representation"},
         )
         return len(rows) > 0
+
+    # ── Growth: Feedback & Retention Emails ──────────────────────────────────
+
+    async def create_feedback(self, feedback: dict[str, Any]) -> dict[str, Any]:
+        try:
+            rows: list[dict[str, Any]] = await self._request(
+                "POST",
+                "user_feedback",
+                extra_headers={"Prefer": "return=representation"},
+                json_body={**feedback, "created_at": _now_iso()},
+            )
+            return rows[0] if rows else feedback
+        except RuntimeError:
+            # Graceful fallback if migration has not been applied yet
+            return {**feedback, "id": f"fb_mem_{secrets.token_hex(6)}", "persisted": False}
+
+    async def list_retention_candidates(self) -> list[ProfileRecord]:
+        try:
+            rows: list[ProfileRecord] = await self._request(
+                "GET",
+                "profiles?select=user_id,display_name,email,email_digest_enabled,updated_at&limit=500",
+            )
+            return rows
+        except RuntimeError:
+            return []
+
+    async def was_retention_email_sent(
+        self, user_id: str, email_kind: str, period_key: str
+    ) -> bool:
+        try:
+            rows: list[dict[str, Any]] = await self._request(
+                "GET",
+                f"retention_emails_log?user_id=eq.{quote(user_id, safe='')}"
+                f"&email_kind=eq.{quote(email_kind, safe='')}"
+                f"&period_key=eq.{quote(period_key, safe='')}&select=id&limit=1",
+            )
+            return len(rows) > 0
+        except RuntimeError:
+            return False
+
+    async def log_retention_email(
+        self, user_id: str, email_kind: str, period_key: str
+    ) -> None:
+        try:
+            await self._request(
+                "POST",
+                "retention_emails_log",
+                extra_headers={"Prefer": "resolution=ignore-duplicates"},
+                json_body={
+                    "user_id": user_id,
+                    "email_kind": email_kind,
+                    "period_key": period_key,
+                    "sent_at": _now_iso(),
+                },
+            )
+        except RuntimeError:
+            return None

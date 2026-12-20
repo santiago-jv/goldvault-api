@@ -496,6 +496,29 @@ class InMemoryGoldVaultStore:
         ]
         return len(self.webhooks) < before
 
+    async def create_feedback(self, feedback: dict[str, Any]) -> dict[str, Any]:
+        if not hasattr(self, "feedback_items"):
+            self.feedback_items: list[dict[str, Any]] = []
+        row = {"id": f"fb_{len(self.feedback_items) + 1}", **feedback}
+        self.feedback_items.append(row)
+        return row
+
+    async def list_retention_candidates(self) -> list[dict[str, Any]]:
+        return list(self.profiles)
+
+    async def was_retention_email_sent(
+        self, user_id: str, email_kind: str, period_key: str
+    ) -> bool:
+        log: set[tuple[str, str, str]] = getattr(self, "_retention_log", set())
+        return (user_id, email_kind, period_key) in log
+
+    async def log_retention_email(
+        self, user_id: str, email_kind: str, period_key: str
+    ) -> None:
+        if not hasattr(self, "_retention_log"):
+            self._retention_log: set[tuple[str, str, str]] = set()
+        self._retention_log.add((user_id, email_kind, period_key))
+
 
 def create_seeded_store() -> InMemoryGoldVaultStore:
     store = InMemoryGoldVaultStore()

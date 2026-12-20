@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
 from app.api.router import create_api_router
+from app.api.routes.growth import CreateFeedbackInput
 from app.data.supabase_store import StorePersistenceError, SupabaseStore
 from app.domain.enums import APP_VERSION
 from app.mcp.server import MCP_TOOL_NAMES, handle_mcp_request
@@ -21,6 +22,7 @@ from app.security.guardrails import (
     json_response,
     resolve_config,
 )
+from app.services.analytics_service import capture_exception
 from app.types import GoldVaultStore
 from app.ui.docs_page import render_docs_html
 from app.validation.schemas import (
@@ -87,6 +89,7 @@ _OPENAPI_SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     CreateGoalInput,
     UpsertGoalInput,
     CreateWebhookInput,
+    CreateFeedbackInput,
 )
 
 _REQUEST_BODY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
@@ -117,6 +120,7 @@ _REQUEST_BODY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
     ("/api/v1/movements/{movement_id}", "put"): UpsertMovementInput,
     ("/api/v1/goals", "post"): CreateGoalInput,
     ("/api/v1/goals/{goal_id}", "put"): UpsertGoalInput,
+    ("/api/v1/feedback", "post"): CreateFeedbackInput,
 }
 
 _QUERY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
@@ -381,8 +385,15 @@ def create_app(
                 "[goldvault-api] Persistence error (%s): %s", exc.status_code, exc.public_message
             )
             return json_response({"ok": False, "error": exc.public_message}, exc.status_code, rate)
-        except Exception:
+        except Exception as exc:
             logger.exception("[goldvault-api] Unhandled server error")
+            await capture_exception(
+                "anonymous-api",
+                type(exc).__name__,
+                str(exc),
+                path=request.url.path,
+                method=request.method,
+            )
             return json_response({"ok": False, "error": "Internal server error."}, 500, rate)
 
         response = apply_standard_headers(response, rate)

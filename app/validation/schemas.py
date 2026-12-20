@@ -172,6 +172,8 @@ class UpsertProfileInput(SyncInput):
     default_space_id: str | None = Field(default=None, max_length=80)
     display_name: str | None = Field(default=None, max_length=120)
     avatar: str | None = Field(default=None, max_length=500)
+    email: str | None = Field(default=None, max_length=254)
+    email_digest_enabled: bool | None = None
 
 
 class CategoryInput(StrictModel):

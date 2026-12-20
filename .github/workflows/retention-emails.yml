@@ -1,0 +1,31 @@
+name: Retention & Due-Date Emails
+
+on:
+  schedule:
+    # Daily at 13:00 UTC (8:00 AM Colombia / COT)
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run without sending emails (true/false)'
+        required: false
+        default: 'false'
+
+jobs:
+  run-retention:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger GoldVault retention sweep
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          API_BASE: https://goldvault-api.vercel.app
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "CRON_SECRET is not configured in GitHub Secrets; skipping."
+            exit 0
+          fi
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            "$API_BASE/api/v1/internal/retention/run?dry_run=$DRY_RUN"
+          echo ""

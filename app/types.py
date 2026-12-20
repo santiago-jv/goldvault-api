@@ -84,6 +84,8 @@ class ProfileRecord(TypedDict, total=False):
     user_id: str
     display_name: str | None
     avatar: str | None
+    email: str | None
+    email_digest_enabled: bool | None
     updated_at: str
 
 
@@ -370,6 +372,18 @@ class WebhookStore(Protocol):
 
 
 @runtime_checkable
+class GrowthStore(Protocol):
+    async def create_feedback(self, feedback: dict[str, Any]) -> dict[str, Any]: ...
+    async def list_retention_candidates(self) -> list[ProfileRecord]: ...
+    async def was_retention_email_sent(
+        self, user_id: str, email_kind: str, period_key: str
+    ) -> bool: ...
+    async def log_retention_email(
+        self, user_id: str, email_kind: str, period_key: str
+    ) -> None: ...
+
+
+@runtime_checkable
 class GoldVaultStore(
     AuthStore,
     ProfileStore,
@@ -382,6 +396,7 @@ class GoldVaultStore(
     RecurringStore,
     FxStore,
     WebhookStore,
+    GrowthStore,
     Protocol,
 ):
     """Aggregate persistence protocol composed of domain-specific store interfaces."""

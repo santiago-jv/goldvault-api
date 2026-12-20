@@ -19,7 +19,9 @@ from app.api.finance_helpers import (
 )
 from app.domain.enums import ApiScope
 from app.security.guardrails import generate_raw_api_key, json_response, sha256_hex
+from app.services.analytics_service import capture_event
 from app.services.fx_service import resolve_usd_cop_rate
+from app.types import ProfileRecord
 from app.validation.schemas import CreateApiKeyInput, UpsertProfileInput, is_safe_id
 
 
@@ -94,9 +96,16 @@ def create_bootstrap_profile_router() -> APIRouter:
         parsed, parse_err = await parse_json_body(request, UpsertProfileInput, rate)
         if parse_err or parsed is None:
             return parse_err or store_unavailable(rate)
-        profile = await store.upsert_profile(
-            {"user_id": auth.user_id, "display_name": parsed.display_name, "avatar": parsed.avatar}
-        )
+        profile_payload: ProfileRecord = {
+            "user_id": auth.user_id,
+            "display_name": parsed.display_name,
+            "avatar": parsed.avatar,
+        }
+        if parsed.email is not None:
+            profile_payload["email"] = parsed.email
+        if parsed.email_digest_enabled is not None:
+            profile_payload["email_digest_enabled"] = parsed.email_digest_enabled
+        profile = await store.upsert_profile(profile_payload)
         return json_response({"ok": True, "profile": profile}, 200, rate)
 
     @router.get("/api-keys")
@@ -137,6 +146,12 @@ def create_bootstrap_profile_router() -> APIRouter:
                 "expires_at": expires_at,
                 "revoked_at": None,
             }
+        )
+        background_tasks.add_task(
+            capture_event,
+            auth.user_id,
+            "api_key_created",
+            {"scopes": [str(s) for s in parsed.scopes]},
         )
         return json_response({"ok": True, "api_key": created, "secret": raw_key}, 201, rate)
 

@@ -9,6 +9,7 @@ from app.api.routes.budgets import create_budgets_router
 from app.api.routes.credit_cards import create_credit_cards_router
 from app.api.routes.fx_webhooks import create_fx_webhooks_router
 from app.api.routes.goals import create_goals_router
+from app.api.routes.growth import create_growth_router
 from app.api.routes.loans import create_loans_router
 from app.api.routes.movements import create_movements_router
 from app.api.routes.recurring import create_recurring_router
@@ -47,4 +48,5 @@ def create_api_router() -> APIRouter:
     router.include_router(create_summary_router())
     router.include_router(create_movements_router())
     router.include_router(create_goals_router())
+    router.include_router(create_growth_router())
     return router
