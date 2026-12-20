@@ -13,6 +13,7 @@ from app.domain.enums import (
     AccountType,
     ApiScope,
     CurrencyCode,
+    InterestBasis,
     MovementStatus,
     PaymentMethod,
 )
@@ -389,6 +390,11 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "term_months": {"type": ["integer", "null"], "minimum": 1, "maximum": 480},
                     "cuota": {"type": ["number", "null"]},
                     "first_due_date": {"type": ["string", "null"]},
+                    "disbursement_date": {"type": ["string", "null"]},
+                    "interest_basis": {
+                        "type": ["string", "null"],
+                        "enum": [b.value for b in InterestBasis] + [None],
+                    },
                     "payment_day": {"type": ["integer", "null"], "minimum": 1, "maximum": 31},
                     "account": {"type": ["string", "null"]},
                     "paid_count": {"type": "integer", "minimum": 0, "maximum": 480},

@@ -29,6 +29,17 @@ from app.types import (
 )
 from app.validation.schemas import CreateMovementInput, current_iso_date
 
+_CARD_DELTA_KEY = "_gv_card_delta"
+
+
+def sanitize_movement_for_client(mv: MovementRecord) -> MovementRecord:
+    """Strips internal ledger bookkeeping keys from movement JSON responses."""
+    inst = mv.get("installments")
+    if not isinstance(inst, dict) or _CARD_DELTA_KEY not in inst:
+        return mv
+    cleaned = {k: v for k, v in inst.items() if k != _CARD_DELTA_KEY}
+    return {**mv, "installments": cleaned or None}
+
 
 def resolve_default_space(
     spaces: list[SpaceRecord], requested_space_id: str | None = None
@@ -244,18 +255,48 @@ async def apply_movement_balance_effect(
             card_amt = await _convert_amount_for_currency(
                 store, user_id, mov_date, amount_cop, card_ccy, orig_ccy, orig_amt, fx_val
             )
-            card_delta = -sign * card_amt
-            await store.upsert_credit_card(
-                {
-                    **card,
-                    "current_balance": round(
-                        max(0.0, float(card.get("current_balance", 0)) + card_delta), 2
-                    ),
-                    "statement_balance": round(
-                        max(0.0, float(card.get("statement_balance", 0)) + card_delta), 2
-                    ),
-                }
-            )
+            prev_current = float(card.get("current_balance", 0))
+            prev_statement = float(card.get("statement_balance", 0))
+            if sign > 0:
+                applied_current = round(min(prev_current, card_amt), 2)
+                applied_statement = round(min(prev_statement, card_amt), 2)
+                new_current = round(max(0.0, prev_current - applied_current), 2)
+                new_statement = round(max(0.0, prev_statement - applied_statement), 2)
+                await store.upsert_credit_card(
+                    {
+                        **card,
+                        "current_balance": new_current,
+                        "statement_balance": new_statement,
+                    }
+                )
+                mv_id = mv.get("id")
+                if mv_id:
+                    existing_inst = mv.get("installments")
+                    inst_meta = dict(existing_inst) if isinstance(existing_inst, dict) else {}
+                    inst_meta[_CARD_DELTA_KEY] = {
+                        "current": applied_current,
+                        "statement": applied_statement,
+                    }
+                    with contextlib.suppress(Exception):
+                        await store.update_movement(user_id, mv_id, {"installments": inst_meta})
+            else:
+                existing_inst = mv.get("installments")
+                delta_meta = (
+                    existing_inst.get(_CARD_DELTA_KEY) if isinstance(existing_inst, dict) else None
+                )
+                if isinstance(delta_meta, dict):
+                    revert_current = float(delta_meta.get("current", 0.0))
+                    revert_statement = float(delta_meta.get("statement", 0.0))
+                else:
+                    revert_current = card_amt
+                    revert_statement = card_amt
+                await store.upsert_credit_card(
+                    {
+                        **card,
+                        "current_balance": round(max(0.0, prev_current + revert_current), 2),
+                        "statement_balance": round(max(0.0, prev_statement + revert_statement), 2),
+                    }
+                )
         if pm == PaymentMethod.ACCOUNT and normalize_text(account_name) != normalize_text(card_ref):
             delta_usd = (
                 -sign * float(orig_amt)

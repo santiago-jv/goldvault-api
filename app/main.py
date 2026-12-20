@@ -249,11 +249,18 @@ def create_app(
                 "Supports custom billing cycles (cycle_start_day, from/to, cycle), "
                 "carryover opening/closing balances, idempotent atomic writes, dry_run validation, "
                 "accounts & savings pockets with annual_rate (% E.A.) yield estimates, mandatory "
-                "expense origin, credit card debt & installments, loans, transfers, budgets, "
+                "expense origin, credit card debt & installments, loans with equal-month or "
+                "calendar-day interest schedules, transfers, budgets, "
                 "recurring items, historical FX rates, and webhooks. Agent onboarding guide: /skill.md"
             ),
             routes=app.routes,
         )
+        schema["servers"] = [
+            {
+                "url": "https://goldvault-api.vercel.app",
+                "description": "GoldVault API Production",
+            }
+        ]
         components = schema.setdefault("components", {})
         schemas_dict = components.setdefault("schemas", {})
         components["securitySchemes"] = {

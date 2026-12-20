@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+import json
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -55,6 +56,50 @@ _LEGACY_MOVEMENT_COLS = (
 _NEW_MOVEMENT_KEYS = {"due_date", "external_ref", "idempotency_key", "installments", "deleted_at"}
 _GV_META_TYPE = "_gv_type"
 _GV_META_STATUS = "_gv_status"
+_GV_LOAN_META_PREFIX = "\n<!--gv_loan_meta:"
+_GV_LOAN_META_SUFFIX = "-->"
+
+
+def _pack_legacy_loan(loan: dict[str, Any]) -> dict[str, Any]:
+    """Encodes disbursement_date/interest_basis inside notes if DB columns do not exist yet."""
+    packed = dict(loan)
+    disb = packed.pop("disbursement_date", None)
+    basis = packed.pop("interest_basis", None)
+    meta: dict[str, Any] = {}
+    if disb:
+        meta["disbursement_date"] = disb
+    if basis and basis != "equal_months":
+        meta["interest_basis"] = str(basis)
+    raw_notes = str(packed.get("notes") or "")
+    if _GV_LOAN_META_PREFIX in raw_notes:
+        raw_notes = raw_notes.split(_GV_LOAN_META_PREFIX, 1)[0]
+    if meta:
+        packed["notes"] = (
+            f"{raw_notes}{_GV_LOAN_META_PREFIX}{json.dumps(meta)}{_GV_LOAN_META_SUFFIX}"
+        )
+    else:
+        packed["notes"] = raw_notes or None
+    return packed
+
+
+def _unpack_loan(row: LoanRecord) -> LoanRecord:
+    raw_notes = row.get("notes")
+    if not isinstance(raw_notes, str) or _GV_LOAN_META_PREFIX not in raw_notes:
+        return row
+    clean_notes, rest = raw_notes.split(_GV_LOAN_META_PREFIX, 1)
+    json_part = rest.split(_GV_LOAN_META_SUFFIX, 1)[0]
+    out: dict[str, Any] = dict(row)
+    out["notes"] = clean_notes or None
+    try:
+        meta = json.loads(json_part)
+        if isinstance(meta, dict):
+            if not out.get("disbursement_date") and meta.get("disbursement_date"):
+                out["disbursement_date"] = meta["disbursement_date"]
+            if not out.get("interest_basis") and meta.get("interest_basis"):
+                out["interest_basis"] = meta["interest_basis"]
+    except Exception:
+        pass
+    return out  # type: ignore[return-value]
 
 
 class StorePersistenceError(RuntimeError):
@@ -753,23 +798,41 @@ class SupabaseStore:
         if space_id:
             params.append(("space_id", f"eq.{space_id}"))
         rows: list[LoanRecord] = await self._request("GET", f"loans?{urlencode(params)}")
-        return rows
+        return [_unpack_loan(r) for r in rows]
 
     async def get_loan(self, user_id: str, loan_id: str) -> LoanRecord | None:
         rows: list[LoanRecord] = await self._request(
             "GET",
             f"loans?user_id=eq.{quote(user_id, safe='')}&id=eq.{quote(loan_id, safe='')}&limit=1",
         )
-        return rows[0] if rows else None
+        return _unpack_loan(rows[0]) if rows else None
 
     async def upsert_loan(self, loan: LoanRecord) -> LoanRecord:
-        rows: list[LoanRecord] = await self._request(
-            "POST",
-            "loans?on_conflict=user_id,id",
-            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
-            json_body={**loan, "updated_at": _now_iso()},
-        )
-        return rows[0] if rows else loan
+        try:
+            rows: list[LoanRecord] = await self._request(
+                "POST",
+                "loans?on_conflict=user_id,id",
+                extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                json_body={**loan, "updated_at": _now_iso()},
+            )
+            return _unpack_loan(rows[0]) if rows else loan
+        except RuntimeError as exc:
+            msg = str(exc)
+            if (
+                "42703" in msg
+                or "PGRST204" in msg
+                or "disbursement_date" in msg
+                or "interest_basis" in msg
+            ):
+                packed = _pack_legacy_loan(dict(loan))
+                rows = await self._request(
+                    "POST",
+                    "loans?on_conflict=user_id,id",
+                    extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                    json_body={**packed, "updated_at": _now_iso()},
+                )
+                return _unpack_loan(rows[0]) if rows else loan
+            raise
 
     async def delete_loan(self, user_id: str, loan_id: str) -> bool:
         rows: list[dict[str, str]] = await self._request(

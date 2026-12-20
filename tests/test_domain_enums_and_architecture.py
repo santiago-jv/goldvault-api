@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from app.data.supabase_store import SupabaseStore
+from app.data.supabase_store import SupabaseStore, _pack_legacy_loan, _unpack_loan
 from app.domain.enums import (
     APP_VERSION,
     LEGACY_DB_STATUSES,
@@ -19,13 +19,14 @@ from app.domain.enums import (
     AuthMethod,
     BudgetPeriod,
     CurrencyCode,
+    InterestBasis,
     MovementStatus,
     MovementType,
     PaymentMethod,
     WebhookEvent,
 )
 from app.main import create_app
-from app.mcp.server import _tool_definitions
+from app.mcp.server import MCP_TOOL_NAMES, _tool_definitions
 from app.services.fx_service import fetch_historical_fx_rate, fetch_live_fx_rate
 from app.services.ledger_service import resolve_default_space
 from app.types import (
@@ -42,7 +43,12 @@ from app.types import (
     SpaceStore,
     WebhookStore,
 )
-from tests.test_api_mcp_security import InMemoryGoldVaultStore, create_seeded_store, make_client
+from tests.test_api_mcp_security import (
+    KEY_USER_A,
+    InMemoryGoldVaultStore,
+    create_seeded_store,
+    make_client,
+)
 
 
 def test_app_version_single_source_of_truth() -> None:
@@ -223,3 +229,175 @@ async def test_service_layer_fx_identity_and_space_resolution() -> None:
         health = await client.get("/health")
         assert health.status_code == 200
         assert health.json()["version"] == APP_VERSION
+
+
+@pytest.mark.asyncio
+async def test_audit_defect_21_calendar_days_loan_schedule_matches_bank_table() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        create = await client.post(
+            "/api/v1/loans",
+            headers=auth,
+            json={
+                "name": "Libre inversion Nu",
+                "principal": 10831905,
+                "annual_rate": 28.93,
+                "term_months": 12,
+                "cuota": 1036514.46,
+                "disbursement_date": "2026-12-03",
+                "first_due_date": "2027-01-08",
+                "payment_day": 8,
+                "interest_basis": InterestBasis.CALENDAR_DAYS,
+            },
+        )
+        assert create.status_code == 201
+        loan_id = create.json()["loan"]["id"]
+        assert create.json()["loan"]["interest_basis"] == InterestBasis.CALENDAR_DAYS
+        assert create.json()["loan"]["disbursement_date"] == "2026-12-03"
+
+        sched_res = await client.get(f"/api/v1/loans/{loan_id}/schedule", headers=auth)
+        assert sched_res.status_code == 200
+        rows = sched_res.json()["schedule"]
+        assert len(rows) == 12
+        assert rows[0]["days"] == 36
+        # Matches Nu Colombia calendar-day interest (~274,839) vs 30-day estimate (~231,810)
+        assert 274000 <= rows[0]["interest"] <= 276000
+        assert rows[1]["days"] == 31
+        assert rows[2]["days"] == 28
+        assert rows[-1]["balance"] == 0.0
+        total_principal = round(sum(r["principal"] for r in rows), 2)
+        total_interest = round(sum(r["interest"] for r in rows), 2)
+        assert total_principal == 10831905.0
+        assert total_interest > 1_600_000.0
+
+    # Zero-downtime legacy codec round-trip for loans table without new columns
+    packed = _pack_legacy_loan(
+        {
+            "id": "ln_1",
+            "notes": "Personal loan",
+            "disbursement_date": "2026-12-03",
+            "interest_basis": InterestBasis.CALENDAR_DAYS,
+        }
+    )
+    assert "disbursement_date" not in packed
+    unpacked = _unpack_loan(packed)  # type: ignore[arg-type]
+    assert unpacked["notes"] == "Personal loan"
+    assert unpacked["disbursement_date"] == "2026-12-03"
+    assert unpacked["interest_basis"] == InterestBasis.CALENDAR_DAYS
+
+
+@pytest.mark.asyncio
+async def test_audit_defect_29_deleting_zero_balance_or_overpaid_card_payment_creates_no_phantom_debt() -> (
+    None
+):
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        # Card with 0 current_balance and 0 statement_balance
+        cc_res = await client.post(
+            "/api/v1/credit-cards",
+            headers=auth,
+            json={"name": "Nu Cero"},
+        )
+        assert cc_res.status_code == 201
+        card_id = cc_res.json()["credit_card"]["id"]
+
+        # 1) Pay via POST /movements type=card_payment on 0-balance card, then delete
+        mv_pay = await client.post(
+            "/api/v1/movements",
+            headers=auth,
+            json={
+                "type": "card_payment",
+                "amount": 50000,
+                "credit_card": "Nu Cero",
+                "account": "Nequi",
+                "date": "2026-12-19",
+            },
+        )
+        assert mv_pay.status_code == 201
+        assert mv_pay.json()["movement"].get("installments") is None
+        mv_id = mv_pay.json()["movement"]["id"]
+
+        cards_after_pay = {
+            c["name"]: c
+            for c in (await client.get("/api/v1/credit-cards", headers=auth)).json()["credit_cards"]
+        }
+        assert cards_after_pay["Nu Cero"]["current_balance"] == 0.0
+        assert cards_after_pay["Nu Cero"]["statement_balance"] == 0.0
+
+        assert (await client.delete(f"/api/v1/movements/{mv_id}", headers=auth)).status_code == 200
+        cards_after_del = {
+            c["name"]: c
+            for c in (await client.get("/api/v1/credit-cards", headers=auth)).json()["credit_cards"]
+        }
+        assert cards_after_del["Nu Cero"]["current_balance"] == 0.0
+        assert cards_after_del["Nu Cero"]["statement_balance"] == 0.0
+
+        # 2) Overpay via POST /credit-cards/{id}/payments (debt 1000, pay 5000) then delete -> exact 1000
+        assert (
+            await client.patch(
+                f"/api/v1/credit-cards/{card_id}",
+                headers=auth,
+                json={"current_balance": 1000, "statement_balance": 400},
+            )
+        ).status_code == 200
+        direct_pay = await client.post(
+            f"/api/v1/credit-cards/{card_id}/payments",
+            headers=auth,
+            json={"amount": 5000, "account": "Nequi", "date": "2026-12-19"},
+        )
+        assert direct_pay.status_code == 201
+        assert direct_pay.json()["movement"].get("installments") is None
+        direct_mv_id = direct_pay.json()["movement"]["id"]
+        assert direct_pay.json()["credit_card"]["current_balance"] == 0.0
+        assert direct_pay.json()["credit_card"]["statement_balance"] == 0.0
+
+        assert (
+            await client.delete(f"/api/v1/movements/{direct_mv_id}", headers=auth)
+        ).status_code == 200
+        cards_final = {
+            c["name"]: c
+            for c in (await client.get("/api/v1/credit-cards", headers=auth)).json()["credit_cards"]
+        }
+        assert cards_final["Nu Cero"]["current_balance"] == 1000.0
+        assert cards_final["Nu Cero"]["statement_balance"] == 400.0
+
+
+@pytest.mark.asyncio
+async def test_audit_defects_19_22_23_24_27_28_openapi_servers_and_docs_parity() -> None:
+    store = create_seeded_store()
+    async with make_client(store) as client:
+        openapi_res = await client.get("/openapi.json")
+        assert openapi_res.status_code == 200
+        spec = openapi_res.json()
+        assert spec["info"]["version"] == APP_VERSION
+        assert (
+            spec.get("servers") and spec["servers"][0]["url"] == "https://goldvault-api.vercel.app"
+        )
+
+        summary_params = {p["name"] for p in spec["paths"]["/api/v1/summary"]["get"]["parameters"]}
+        assert {"from", "to", "cycle", "ym"}.issubset(summary_params)
+        assert "requestBody" in spec["paths"]["/api/v1/movements"]["post"]
+
+        health = (await client.get("/health")).json()
+        status = (await client.get("/status")).json()
+        assert health["version"] == status["version"] == APP_VERSION
+        assert set(health["mcp_tools"]) == set(MCP_TOOL_NAMES)
+        assert set(status["mcp_tools"]) == set(MCP_TOOL_NAMES)
+
+        docs_html = (await client.get("/docs")).text
+        assert f"FastAPI v{APP_VERSION}" in docs_html
+        for tool_name in MCP_TOOL_NAMES:
+            assert tool_name in docs_html, f"/docs missing MCP tool {tool_name}"
+        for expected_doc_token in (
+            "/api-keys",
+            "/bootstrap",
+            "/profile",
+            "/webhooks",
+            "/budgets/:budget_id",
+            "card_payment",
+            "calendar_days",
+            "/health",
+        ):
+            assert expected_doc_token in docs_html, f"/docs missing {expected_doc_token}"

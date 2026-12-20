@@ -3,7 +3,7 @@ from __future__ import annotations
 import calendar
 import re
 import unicodedata
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -12,6 +12,7 @@ from app.domain.enums import (
     DEFAULT_CATEGORY_NAME,
     AccountType,
     CurrencyCode,
+    InterestBasis,
     MovementStatus,
     WebhookEvent,
 )
@@ -144,11 +145,20 @@ def build_loan_schedule(loan: LoanRecord) -> list[dict[str, Any]]:
         cuota = round(principal / term, 2)
 
     first_due = loan.get("first_due_date")
+    disbursement_date = loan.get("disbursement_date")
+    interest_basis = str(loan.get("interest_basis") or InterestBasis.EQUAL_MONTHS)
+    use_calendar_days = (
+        interest_basis == InterestBasis.CALENDAR_DAYS
+        and first_due is not None
+        and annual_rate is not None
+        and float(annual_rate) > 0
+    )
     pay_day = loan.get("payment_day")
     paid_count = int(loan.get("paid_count", 0))
 
     remaining = principal
     schedule: list[dict[str, Any]] = []
+    prev_due_iso: str | None = None
     for idx in range(term):
         due_date: str | None = (
             add_months_date(
@@ -159,23 +169,45 @@ def build_loan_schedule(loan: LoanRecord) -> list[dict[str, Any]]:
             if first_due
             else None
         )
-        interest = round(remaining * monthly_rate, 2) if monthly_rate > 0 else 0.0
+        period_days: int | None = None
+        period_rate_val = monthly_rate
+        if use_calendar_days and due_date is not None:
+            if idx == 0:
+                ref_start = (
+                    disbursement_date
+                    if disbursement_date
+                    else add_months_date(
+                        due_date, -1, preferred_day=int(pay_day) if pay_day is not None else None
+                    )
+                )
+            else:
+                ref_start = prev_due_iso or add_months_date(
+                    due_date, -1, preferred_day=int(pay_day) if pay_day is not None else None
+                )
+            period_days = max(
+                1, (date.fromisoformat(due_date) - date.fromisoformat(ref_start)).days
+            )
+            period_rate_val = (1.0 + float(annual_rate) / 100.0) ** (period_days / 365.0) - 1.0  # type: ignore[arg-type]
+        interest = round(remaining * period_rate_val, 2) if period_rate_val > 0 else 0.0
         principal_part = round(min(remaining, max(0.0, cuota - interest)), 2)
         if idx == term - 1 and remaining > 0:
             principal_part = round(remaining, 2)
         payment_total = round(principal_part + interest, 2)
         remaining = round(max(0.0, remaining - principal_part), 2)
-        schedule.append(
-            {
-                "installment": idx + 1,
-                "due_date": due_date,
-                "amount": payment_total,
-                "interest": interest,
-                "principal": principal_part,
-                "balance": remaining,
-                "status": MovementStatus.PAID if idx < paid_count else MovementStatus.PENDING,
-            }
-        )
+        row: dict[str, Any] = {
+            "installment": idx + 1,
+            "due_date": due_date,
+            "amount": payment_total,
+            "interest": interest,
+            "principal": principal_part,
+            "balance": remaining,
+            "status": MovementStatus.PAID if idx < paid_count else MovementStatus.PENDING,
+        }
+        if period_days is not None:
+            row["days"] = period_days
+            row["rate_pct"] = round(period_rate_val * 100.0, 5)
+        schedule.append(row)
+        prev_due_iso = due_date
     return schedule
 
 
@@ -215,6 +247,8 @@ def enrich_loan(loan: LoanRecord) -> dict[str, Any]:
         "monthly_rate_pct": monthly_rate_pct,
         "cuota": float(raw_cuota) if raw_cuota is not None else None,
         "first_due_date": first_due,
+        "disbursement_date": loan.get("disbursement_date"),
+        "interest_basis": loan.get("interest_basis") or InterestBasis.EQUAL_MONTHS,
         "next_due_date": next_due,
         "next_due": next_due,
         "paid_count": paid_count,

@@ -85,6 +85,8 @@ def create_loans_router() -> APIRouter:
             "term_months": parsed.term_months,
             "cuota": round(parsed.cuota, 2) if parsed.cuota is not None else None,
             "first_due_date": parsed.first_due_date,
+            "disbursement_date": parsed.disbursement_date,
+            "interest_basis": parsed.interest_basis,
             "payment_day": parsed.payment_day,
             "account": parsed.account,
             "paid_count": parsed.paid_count,
@@ -132,6 +134,10 @@ def create_loans_router() -> APIRouter:
             updated["cuota"] = parsed.cuota
         if "first_due_date" in fields:
             updated["first_due_date"] = parsed.first_due_date
+        if "disbursement_date" in fields:
+            updated["disbursement_date"] = parsed.disbursement_date
+        if "interest_basis" in fields and parsed.interest_basis is not None:
+            updated["interest_basis"] = parsed.interest_basis
         if "payment_day" in fields:
             updated["payment_day"] = parsed.payment_day
         if "account" in fields:

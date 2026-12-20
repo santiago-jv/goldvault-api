@@ -11,6 +11,7 @@ from app.domain.enums import (
     ApiScope,
     BudgetPeriod,
     CurrencyCode,
+    InterestBasis,
     MovementStatus,
     MovementType,
     PaymentMethod,
@@ -361,6 +362,8 @@ class CreateLoanInput(StrictModel):
     term_months: int | None = Field(default=None, ge=1, le=480)
     cuota: float | None = Field(default=None, gt=0, le=100_000_000_000)
     first_due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    disbursement_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    interest_basis: InterestBasis = InterestBasis.EQUAL_MONTHS
     payment_day: int | None = Field(default=None, ge=1, le=31)
     account: str | None = Field(default=None, min_length=1, max_length=80)
     paid_count: int = Field(default=0, ge=0, le=480)
@@ -377,6 +380,8 @@ class UpdateLoanInput(StrictModel):
     term_months: int | None = Field(default=None, ge=1, le=480)
     cuota: float | None = Field(default=None, gt=0, le=100_000_000_000)
     first_due_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    disbursement_date: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
+    interest_basis: InterestBasis | None = None
     payment_day: int | None = Field(default=None, ge=1, le=31)
     account: str | None = Field(default=None, min_length=1, max_length=80)
     paid_count: int | None = Field(default=None, ge=0, le=480)

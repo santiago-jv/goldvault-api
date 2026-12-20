@@ -22,6 +22,7 @@ from app.services.ledger_service import (
     create_single_movement,
     resolve_default_space,
     safe_hard_delete_movement,
+    sanitize_movement_for_client,
 )
 from app.types import MovementRecord
 from app.validation.schemas import (
@@ -105,7 +106,10 @@ def create_movements_router() -> APIRouter:
                 )
             ]
 
-        return json_response({"ok": True, "count": len(rows), "movements": rows}, 200, rate)
+        clean_rows = [sanitize_movement_for_client(m) for m in rows]
+        return json_response(
+            {"ok": True, "count": len(clean_rows), "movements": clean_rows}, 200, rate
+        )
 
     @router.post("/movements/batch")
     async def batch_create_movements(
@@ -231,7 +235,8 @@ def create_movements_router() -> APIRouter:
                 WebhookEvent.MOVEMENT_CREATED,
                 dict(created),
             )
-        payload: dict[str, Any] = {"ok": True, "movement": created}
+        clean_created = sanitize_movement_for_client(created)
+        payload: dict[str, Any] = {"ok": True, "movement": clean_created}
         if dry_run:
             payload["dry_run"] = True
             payload["persisted"] = deduped
@@ -239,6 +244,7 @@ def create_movements_router() -> APIRouter:
         if deduped:
             payload["idempotent"] = True
         if inst_list is not None:
+            clean_inst_list = [sanitize_movement_for_client(m) for m in inst_list]
             plan = [
                 {
                     "movement_id": m["id"],
@@ -247,13 +253,13 @@ def create_movements_router() -> APIRouter:
                     "amount": m.get("amount"),
                     "status": m.get("status"),
                 }
-                for m in inst_list
+                for m in clean_inst_list
             ]
-            payload["movement"] = {**created, "installment_plan": plan}
-            payload["movements"] = inst_list
+            payload["movement"] = {**clean_created, "installment_plan": plan}
+            payload["movements"] = clean_inst_list
             payload["installment_plan"] = plan
         else:
-            payload["movement"] = {**created, "installment_plan": None}
+            payload["movement"] = {**clean_created, "installment_plan": None}
         return json_response(payload, mv_status, rate)
 
     @router.get("/movements/{movement_id}")
@@ -297,10 +303,11 @@ def create_movements_router() -> APIRouter:
                 }
                 for m in siblings
             ]
+        clean_mv = sanitize_movement_for_client(mv)
         return json_response(
             {
                 "ok": True,
-                "movement": {**mv, "installment_plan": installment_plan},
+                "movement": {**clean_mv, "installment_plan": installment_plan},
                 "installment_plan": installment_plan,
             },
             200,
@@ -429,7 +436,9 @@ def create_movements_router() -> APIRouter:
             WebhookEvent.MOVEMENT_UPDATED,
             dict(updated),
         )
-        return json_response({"ok": True, "movement": updated}, 200, rate)
+        return json_response(
+            {"ok": True, "movement": sanitize_movement_for_client(updated)}, 200, rate
+        )
 
     @router.delete("/movements/{movement_id}")
     async def delete_movement(

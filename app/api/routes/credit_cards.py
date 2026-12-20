@@ -29,6 +29,7 @@ from app.services.ledger_service import (
     resolve_default_space,
     restore_account_snapshot,
     safe_hard_delete_movement,
+    sanitize_movement_for_client,
 )
 from app.types import AccountRecord, CreditCardRecord, MovementRecord
 from app.validation.schemas import (
@@ -221,8 +222,12 @@ def create_credit_cards_router() -> APIRouter:
             if usd_card
             else amount_cop
         )
-        new_current = round(max(0.0, float(card.get("current_balance", 0)) - card_amount), 2)
-        new_statement = round(max(0.0, float(card.get("statement_balance", 0)) - card_amount), 2)
+        prev_current = float(card.get("current_balance", 0))
+        prev_statement = float(card.get("statement_balance", 0))
+        applied_current = round(min(prev_current, card_amount), 2)
+        applied_statement = round(min(prev_statement, card_amount), 2)
+        new_current = round(max(0.0, prev_current - applied_current), 2)
+        new_statement = round(max(0.0, prev_statement - applied_statement), 2)
 
         # Accounting rule: credit card payment reduces debt and is NOT a new expense.
         # Persist the movement record FIRST so a failed insert never mutates balances.
@@ -239,6 +244,12 @@ def create_credit_cards_router() -> APIRouter:
             "payment_method": PaymentMethod.ACCOUNT,
             "status": MovementStatus.PAID,
             "source": card["name"],
+            "installments": {
+                "_gv_card_delta": {
+                    "current": applied_current,
+                    "statement": applied_statement,
+                }
+            },
             "orig_currency": CurrencyCode.USD if is_usd else None,
             "orig_amount": parsed.amount if is_usd else None,
             "fx_rate": fx_rate_val if is_usd else None,
@@ -273,7 +284,11 @@ def create_credit_cards_router() -> APIRouter:
             await safe_hard_delete_movement(store, auth.user_id, created_mv["id"])
             raise
         return json_response(
-            {"ok": True, "credit_card": format_credit_card(saved_card), "movement": created_mv},
+            {
+                "ok": True,
+                "credit_card": format_credit_card(saved_card),
+                "movement": sanitize_movement_for_client(created_mv),
+            },
             201,
             rate,
         )

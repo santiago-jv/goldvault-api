@@ -53,6 +53,11 @@ class BudgetPeriod(StrEnum):
     MONTH = "month"
 
 
+class InterestBasis(StrEnum):
+    EQUAL_MONTHS = "equal_months"
+    CALENDAR_DAYS = "calendar_days"
+
+
 class WebhookEvent(StrEnum):
     MOVEMENT_CREATED = "movement.created"
     MOVEMENT_UPDATED = "movement.updated"

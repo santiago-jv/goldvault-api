@@ -9,6 +9,7 @@ from app.domain.enums import (
     AuthMethod,
     BudgetPeriod,
     CurrencyCode,
+    InterestBasis,
     MovementStatus,
     MovementType,
     PaymentMethod,
@@ -34,6 +35,7 @@ __all__ = [
     "GoalRecord",
     "GoalStore",
     "GoldVaultStore",
+    "InterestBasis",
     "LoanRecord",
     "LoanStore",
     "MovementRecord",
@@ -188,6 +190,8 @@ class LoanRecord(TypedDict, total=False):
     term_months: int | None
     cuota: float | None
     first_due_date: str | None
+    disbursement_date: str | None
+    interest_basis: InterestBasis | str
     payment_day: int | None
     account: str | None
     paid_count: int
