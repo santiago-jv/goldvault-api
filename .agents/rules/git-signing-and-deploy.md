@@ -13,6 +13,8 @@ trigger: always_on
    - NEVER use `--no-gpg-sign` or disable `commit.gpgsign`.
    - Verify the signature after committing with `git log -1 --show-signature` (must show `Good "git" signature`).
    - If the SSH agent is blocked in a restricted sandbox, STOP and ask the user to unlock/sign rather than bypassing signing.
+   - Always append the Gemini co-author trailer (separated by a blank line) so GitHub renders the official Gemini icon:
+     `Co-authored-by: Gemini (Antigravity) <176961590+gemini-code-assist[bot]@users.noreply.github.com>`
 
 3. **Quality Gate Before Commit**:
    - Run and pass all four commands before committing:
