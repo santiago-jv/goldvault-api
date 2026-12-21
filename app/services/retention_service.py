@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from app.services.push_service import dispatch_push_to_user
+
 logger = logging.getLogger("goldvault-api.retention")
 
 _RESEND_ENDPOINT = "https://api.resend.com/emails"
@@ -250,7 +252,20 @@ async def run_retention_sweep(
                         days_left,
                         app_url,
                     )
-                    if dry_run or await send_resend_email(email, subject, html):
+                    email_ok = True if dry_run else await send_resend_email(email, subject, html)
+                    push_sent = (
+                        0
+                        if dry_run
+                        else await dispatch_push_to_user(
+                            store,
+                            user_id,
+                            title=subject,
+                            body=f"{ln.get('name') or 'Préstamo'} · {format_cop(float(ln.get('cuota') or 0))}",
+                            url=app_url,
+                            tag=period_key,
+                        )
+                    )
+                    if dry_run or email_ok or push_sent > 0:
                         if not dry_run:
                             await store.log_retention_email(user_id, "due_alert", period_key)
                         sent_count += 1
@@ -266,7 +281,20 @@ async def run_retention_sweep(
             period_key = "welcome:v1"
             if not await store.was_retention_email_sent(user_id, "welcome", period_key):
                 subject, html = build_welcome_activation_email(display_name, app_url)
-                if dry_run or await send_resend_email(email, subject, html):
+                email_ok = True if dry_run else await send_resend_email(email, subject, html)
+                push_sent = (
+                    0
+                    if dry_run
+                    else await dispatch_push_to_user(
+                        store,
+                        user_id,
+                        title="Tu bóveda está lista",
+                        body="Registra tu primer movimiento en 15 segundos.",
+                        url=app_url,
+                        tag=period_key,
+                    )
+                )
+                if dry_run or email_ok or push_sent > 0:
                     if not dry_run:
                         await store.log_retention_email(user_id, "welcome", period_key)
                     sent_count += 1
@@ -291,7 +319,20 @@ async def run_retention_sweep(
                     None,
                     app_url,
                 )
-                if dry_run or await send_resend_email(email, subject, html):
+                email_ok = True if dry_run else await send_resend_email(email, subject, html)
+                push_sent = (
+                    0
+                    if dry_run
+                    else await dispatch_push_to_user(
+                        store,
+                        user_id,
+                        title=subject,
+                        body=f"Gastos recientes: {format_cop(expense)}",
+                        url=app_url,
+                        tag=period_key,
+                    )
+                )
+                if dry_run or email_ok or push_sent > 0:
                     if not dry_run:
                         await store.log_retention_email(user_id, "weekly_digest", period_key)
                     sent_count += 1
@@ -310,7 +351,20 @@ async def run_retention_sweep(
                 period_key = f"reactivate:{today.strftime('%Y-%m')}"
                 if not await store.was_retention_email_sent(user_id, "reactivation", period_key):
                     subject, html = build_reactivation_email(display_name, days_inactive, app_url)
-                    if dry_run or await send_resend_email(email, subject, html):
+                    email_ok = True if dry_run else await send_resend_email(email, subject, html)
+                    push_sent = (
+                        0
+                        if dry_run
+                        else await dispatch_push_to_user(
+                            store,
+                            user_id,
+                            title="Tu ciclo sigue corriendo",
+                            body="Revisa tus saldos y sigue desde hoy en 10 segundos.",
+                            url=app_url,
+                            tag=period_key,
+                        )
+                    )
+                    if dry_run or email_ok or push_sent > 0:
                         if not dry_run:
                             await store.log_retention_email(user_id, "reactivation", period_key)
                         sent_count += 1

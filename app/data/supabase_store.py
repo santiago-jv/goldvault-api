@@ -1037,3 +1037,40 @@ class SupabaseStore:
             )
         except RuntimeError:
             return None
+
+    async def list_push_subscriptions(self, user_id: str) -> list[dict[str, Any]]:
+        try:
+            rows: list[dict[str, Any]] = await self._request(
+                "GET",
+                f"push_subscriptions?user_id=eq.{quote(user_id, safe='')}&order=updated_at.desc",
+            )
+            return rows
+        except RuntimeError:
+            return []
+
+    async def upsert_push_subscription(self, sub: dict[str, Any]) -> dict[str, Any]:
+        payload = {**sub, "updated_at": _now_iso()}
+        try:
+            rows: list[dict[str, Any]] = await self._request(
+                "POST",
+                "push_subscriptions?on_conflict=user_id,endpoint",
+                extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                json_body=payload,
+            )
+            return rows[0] if rows else payload
+        except RuntimeError:
+            return {**payload, "id": f"ps_mem_{secrets.token_hex(6)}", "persisted": False}
+
+    async def delete_push_subscription(self, user_id: str, endpoint: str | None = None) -> int:
+        query = f"push_subscriptions?user_id=eq.{quote(user_id, safe='')}"
+        if endpoint:
+            query += f"&endpoint=eq.{quote(endpoint, safe='')}"
+        try:
+            rows: list[dict[str, Any]] = await self._request(
+                "DELETE",
+                f"{query}&select=id",
+                extra_headers={"Prefer": "return=representation"},
+            )
+            return len(rows)
+        except RuntimeError:
+            return 0

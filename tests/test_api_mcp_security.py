@@ -519,6 +519,34 @@ class InMemoryGoldVaultStore:
             self._retention_log: set[tuple[str, str, str]] = set()
         self._retention_log.add((user_id, email_kind, period_key))
 
+    async def list_push_subscriptions(self, user_id: str) -> list[dict[str, Any]]:
+        subs: list[dict[str, Any]] = getattr(self, "_push_subs", [])
+        return [s for s in subs if s.get("user_id") == user_id]
+
+    async def upsert_push_subscription(self, sub: dict[str, Any]) -> dict[str, Any]:
+        if not hasattr(self, "_push_subs"):
+            self._push_subs: list[dict[str, Any]] = []
+        self._push_subs = [
+            s
+            for s in self._push_subs
+            if not (s.get("user_id") == sub.get("user_id") and s.get("endpoint") == sub.get("endpoint"))
+        ]
+        row = {"id": f"ps_{len(self._push_subs) + 1}", **sub}
+        self._push_subs.append(row)
+        return row
+
+    async def delete_push_subscription(self, user_id: str, endpoint: str | None = None) -> int:
+        subs: list[dict[str, Any]] = getattr(self, "_push_subs", [])
+        before = len(subs)
+        self._push_subs = [
+            s
+            for s in subs
+            if not (
+                s.get("user_id") == user_id and (endpoint is None or s.get("endpoint") == endpoint)
+            )
+        ]
+        return before - len(self._push_subs)
+
 
 def create_seeded_store() -> InMemoryGoldVaultStore:
     store = InMemoryGoldVaultStore()

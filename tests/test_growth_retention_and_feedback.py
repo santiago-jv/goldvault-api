@@ -148,3 +148,46 @@ async def test_retention_sweep_respects_opt_out_and_due_date_priority() -> None:
 async def test_analytics_capture_is_noop_without_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("POSTHOG_API_KEY", raising=False)
     await capture_event("user_a", "movement_created", {"type": "expense"})
+
+
+def test_push_config_register_delete_and_test_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = create_seeded_store()
+    app = create_app(store_override=store)
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {KEY_USER_A}"}
+
+    monkeypatch.setenv("VAPID_PUBLIC_KEY", "test-pub-key")
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", "test-priv-key")
+
+    cfg = client.get("/api/v1/push/config")
+    assert cfg.status_code == 200
+    assert cfg.json()["enabled"] is True
+    assert cfg.json()["vapid_public_key"] == "test-pub-key"
+
+    bad = client.post(
+        "/api/v1/push/subscriptions",
+        headers=headers,
+        json={"kind": "web_push", "endpoint": "https://push.example/sub/1"},
+    )
+    assert bad.status_code == 400
+
+    created = client.post(
+        "/api/v1/push/subscriptions",
+        headers=headers,
+        json={
+            "kind": "web_push",
+            "endpoint": "https://push.example/sub/1",
+            "p256dh": "abc123key",
+            "auth": "xyz789auth",
+            "platform": "web",
+        },
+    )
+    assert created.status_code == 201
+    assert created.json()["subscription"]["endpoint"] == "https://push.example/sub/1"
+
+    removed = client.delete(
+        "/api/v1/push/subscriptions?endpoint=https://push.example/sub/1",
+        headers=headers,
+    )
+    assert removed.status_code == 200
+    assert removed.json()["deleted"] == 1
