@@ -124,9 +124,13 @@ def create_accounts_router() -> APIRouter:
             return json_response({"ok": False, "error": "Account not found."}, 404, rate)
         fields_set = parsed.model_fields_set
         updated: AccountRecord = {**existing}
+        balance_delta = 0.0
+        adj_date = parsed.balance_as_of or today_iso()
         if "balance" in fields_set and parsed.balance is not None:
-            updated["balance"] = round(parsed.balance, 2)
-            updated["balance_as_of"] = parsed.balance_as_of or today_iso()
+            new_bal = round(parsed.balance, 2)
+            balance_delta = round(new_bal - float(existing.get("balance", 0)), 2)
+            updated["balance"] = new_bal
+            updated["balance_as_of"] = adj_date
         elif "balance_as_of" in fields_set and parsed.balance_as_of is not None:
             updated["balance_as_of"] = parsed.balance_as_of
         if "currency" in fields_set and parsed.currency is not None:
@@ -158,8 +162,38 @@ def create_accounts_router() -> APIRouter:
                 if not replaced:
                     acct_names.append(new_name)
                 await store.upsert_space({**space, "accounts": acct_names})
-        saved = await store.upsert_account(updated)
-        return json_response({"ok": True, "account": format_account(saved)}, 200, rate)
+        created_adj: MovementRecord | None = None
+        if balance_delta != 0.0 and parsed.record_adjustment:
+            acct_ccy = str(updated.get("currency") or "COP").upper()
+            exact_abs = round(abs(balance_delta), 2)
+            adj_mv: MovementRecord = {
+                "id": generate_secure_id("mv"),
+                "user_id": auth.user_id,
+                "space_id": space["id"],
+                "date": adj_date,
+                "type": MovementType.ADJUSTMENT,
+                "desc": (parsed.reason or "Ajuste manual de saldo").strip(),
+                "amount": round(exact_abs),
+                "orig_currency": acct_ccy,
+                "orig_amount": exact_abs,
+                "category": None,
+                "account": updated["name"],
+                "payment_method": PaymentMethod.ACCOUNT,
+                "status": MovementStatus.PAID,
+                "source": MovementType.ADJUSTMENT,
+                "installments": {"_gv_adj_delta": balance_delta},
+            }
+            created_adj = await store.create_movement(adj_mv)
+        try:
+            saved = await store.upsert_account(updated)
+        except Exception:
+            if created_adj is not None:
+                await safe_hard_delete_movement(store, auth.user_id, created_adj["id"])
+            raise
+        resp_body: dict[str, object] = {"ok": True, "account": format_account(saved)}
+        if created_adj is not None:
+            resp_body["adjustment_movement"] = sanitize_movement_for_client(created_adj)
+        return json_response(resp_body, 200, rate)
 
     @router.delete("/accounts/{account_id}")
     async def delete_account(
@@ -233,7 +267,8 @@ def create_accounts_router() -> APIRouter:
             return json_response({"ok": False, "error": "Account not found."}, 404, rate)
         adj_date = parsed.date or today_iso()
         acct_ccy = str(existing.get("currency") or "COP").upper()
-        exact_abs = round(abs(parsed.amount), 2)
+        signed_delta = round(parsed.amount, 2)
+        exact_abs = round(abs(signed_delta), 2)
         mv: MovementRecord = {
             "id": generate_secure_id("mv"),
             "user_id": auth.user_id,
@@ -249,6 +284,7 @@ def create_accounts_router() -> APIRouter:
             "payment_method": PaymentMethod.ACCOUNT,
             "status": MovementStatus.PAID,
             "source": MovementType.ADJUSTMENT,
+            "installments": {"_gv_adj_delta": signed_delta},
         }
         created_mv = await store.create_movement(mv)
         new_balance = round(float(existing.get("balance", 0)) + parsed.amount, 2)

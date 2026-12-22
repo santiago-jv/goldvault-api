@@ -803,11 +803,8 @@ class SupabaseStore:
                 legacy_payload = {
                     k: v
                     for k, v in payload.items()
-                    if not (
-                        (k == "annual_rate" and "annual_rate" in err_str)
-                        or (k == "excluded" and "excluded" in err_str)
-                        or (k == "notes" and "notes" in err_str)
-                    )
+                    if k not in {"excluded", "notes"}
+                    and not (k == "annual_rate" and payload.get("annual_rate") is None)
                 }
                 rows = await self._request(
                     "POST",

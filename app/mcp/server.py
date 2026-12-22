@@ -67,6 +67,7 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "update_loan",
     "pay_loan",
     "delete_loan",
+    "list_transfers",
     "create_transfer",
     "get_budgets",
     "upsert_budget",
@@ -482,6 +483,21 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "list_transfers",
+            "title": "List Account Transfers",
+            "description": "Lists internal transfers between accounts with optional space_id, from, and to date filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": {"type": "string"},
+                    "from": {"type": "string", "description": "Start ISO date YYYY-MM-DD"},
+                    "to": {"type": "string", "description": "End ISO date YYYY-MM-DD"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "create_transfer",
             "title": "Transfer Between Own Accounts",
             "description": "Moves money between two own accounts without affecting monthly income or expenses.",
@@ -716,6 +732,11 @@ async def _dispatch_tool(
     elif tool_name == "delete_loan":
         loan_id = str(args.get("id", ""))
         method, path = "DELETE", f"/api/v1/loans/{quote(loan_id, safe='')}"
+    elif tool_name == "list_transfers":
+        qs = urlencode(
+            {k: str(v) for k, v in args.items() if k in {"space_id", "from", "to", "limit"} and v is not None}
+        )
+        method, path = "GET", f"/api/v1/transfers{f'?{qs}' if qs else ''}"
     elif tool_name == "create_transfer":
         method, path, body = "POST", "/api/v1/transfers", args
     elif tool_name == "get_budgets":

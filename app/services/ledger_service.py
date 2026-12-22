@@ -29,19 +29,31 @@ from app.types import (
 from app.validation.schemas import CreateMovementInput, current_iso_date
 
 _CARD_DELTA_KEY = "_gv_card_delta"
+_ADJ_DELTA_KEY = "_gv_adj_delta"
 
 
 def sanitize_movement_for_client(mv: MovementRecord) -> MovementRecord:
     """Strips internal ledger bookkeeping keys and preserves decimal centavos on adjustments."""
     out: MovementRecord = {**mv}
     inst = out.get("installments")
-    if isinstance(inst, dict) and _CARD_DELTA_KEY in inst:
-        cleaned = {k: v for k, v in inst.items() if k != _CARD_DELTA_KEY}
-        out["installments"] = cleaned or None
+    adj_delta: float | None = None
+    if isinstance(inst, dict):
+        if _ADJ_DELTA_KEY in inst:
+            with contextlib.suppress(TypeError, ValueError):
+                adj_delta = round(float(inst[_ADJ_DELTA_KEY]), 2)
+        if _CARD_DELTA_KEY in inst or _ADJ_DELTA_KEY in inst:
+            cleaned = {
+                k: v for k, v in inst.items() if k not in {_CARD_DELTA_KEY, _ADJ_DELTA_KEY}
+            }
+            out["installments"] = cleaned or None
     orig_amt = out.get("orig_amount")
-    if out.get("type") == MovementType.ADJUSTMENT and orig_amt is not None:
-        exact = round(float(orig_amt), 2)
-        out["amount"] = exact  # type: ignore[typeddict-item]
+    if out.get("type") == MovementType.ADJUSTMENT:
+        if adj_delta is not None:
+            out["amount"] = round(abs(adj_delta), 2)  # type: ignore[typeddict-item]
+            out["signed_amount"] = adj_delta  # type: ignore[typeddict-unknown-key]
+        elif orig_amt is not None:
+            exact = round(float(orig_amt), 2)
+            out["amount"] = exact  # type: ignore[typeddict-item]
     return out
 
 
@@ -252,8 +264,9 @@ async def apply_movement_balance_effect(
         return
 
     if mtype == MovementType.CARD_PAYMENT:
-        card_ref = (mv.get("source") or "").strip() or account_name
-        card = await find_or_materialize_card(store, user_id, space, card_ref)
+        raw_src = (mv.get("source") or "").strip()
+        card_ref = raw_src or (account_name if pm == PaymentMethod.CREDIT_CARD else "")
+        card = await find_or_materialize_card(store, user_id, space, card_ref) if card_ref else None
         if card is not None:
             card_ccy = (card.get("currency") or CurrencyCode.COP).upper()
             card_amt = await _convert_amount_for_currency(
@@ -301,7 +314,9 @@ async def apply_movement_balance_effect(
                         "statement_balance": round(max(0.0, prev_statement + revert_statement), 2),
                     }
                 )
-        if pm == PaymentMethod.ACCOUNT and normalize_text(account_name) != normalize_text(card_ref):
+        if pm == PaymentMethod.ACCOUNT and (
+            not card_ref or normalize_text(account_name) != normalize_text(card_ref)
+        ):
             delta_usd = (
                 -sign * float(orig_amt)
                 if orig_amt is not None and orig_ccy == CurrencyCode.USD
@@ -351,6 +366,29 @@ async def apply_movement_balance_effect(
                     store, user_id, prev_from, saved_from["id"] if saved_from else None
                 )
                 raise
+        return
+
+    if mtype == MovementType.ADJUSTMENT:
+        stored = await store.list_accounts(user_id, space["id"])
+        target = normalize_text(account_name)
+        match = next((a for a in stored if normalize_text(a["name"]) == target), None)
+        if match is None:
+            return
+        inst = mv.get("installments")
+        signed_delta: float | None = None
+        if isinstance(inst, dict) and _ADJ_DELTA_KEY in inst:
+            with contextlib.suppress(TypeError, ValueError):
+                signed_delta = float(inst[_ADJ_DELTA_KEY])
+        if signed_delta is None:
+            signed_delta = float(orig_amt) if orig_amt is not None else amount_cop
+        delta = round(sign * signed_delta, 2)
+        await store.upsert_account(
+            {
+                **match,
+                "balance": round(float(match.get("balance", 0)) + delta, 2),
+                "balance_as_of": mov_date,
+            }
+        )
         return
 
     if pm == PaymentMethod.ACCOUNT and mtype in {

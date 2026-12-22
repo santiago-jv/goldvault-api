@@ -147,3 +147,122 @@ def test_six_instinct_accounts_and_goals_limits() -> None:
     accts = client.get("/api/v1/accounts", headers=headers).json()["accounts"]
     arq = next(a for a in accts if a["name"] == "ARQ")
     assert arq["balance"] == 0.0
+
+    # #7: Deleting an adjustment MUST revert the exact signed balance (including centavos)
+    del_adj = client.delete(f"/api/v1/movements/{adj_body['movement']['id']}", headers=headers)
+    assert del_adj.status_code == 200
+    accts_after_del = client.get("/api/v1/accounts", headers=headers).json()["accounts"]
+    morse_after = next(a for a in accts_after_del if a["name"] == "Morse")
+    assert morse_after["balance"] == 1470.12
+
+    # #8: PATCH /accounts/{id} balance creates an auditable adjustment movement, and DELETE reverts it
+    patch_bal = client.patch(
+        "/api/v1/accounts/acc_nu_bank",
+        headers=headers,
+        json={"balance": 850000, "reason": "Cuadre extracto"},
+    )
+    assert patch_bal.status_code == 200
+    adj_mv = patch_bal.json()["adjustment_movement"]
+    assert adj_mv["type"] == "adjustment"
+    assert adj_mv["amount"] == 150000
+    assert adj_mv["signed_amount"] == -150000
+
+    assert client.delete(f"/api/v1/movements/{adj_mv['id']}", headers=headers).status_code == 200
+    accts_reverted = client.get("/api/v1/accounts", headers=headers).json()["accounts"]
+    nu_reverted = next(a for a in accts_reverted if a["name"] == "Nu Bank")
+    assert nu_reverted["balance"] == 1000000.0
+
+    # GET /api/v1/transfers lists transfers created via POST /api/v1/transfers
+    tx = client.post(
+        "/api/v1/transfers",
+        headers=headers,
+        json={
+            "from_account": "Nu Bank",
+            "to_account": "ARQ",
+            "amount": 200000,
+            "date": "2026-12-21",
+            "note": "Pase a ARQ",
+        },
+    )
+    assert tx.status_code == 201
+    listed_tx = client.get("/api/v1/transfers", headers=headers)
+    assert listed_tx.status_code == 200
+    assert listed_tx.json()["count"] == 1
+    assert listed_tx.json()["transfers"][0]["from_account"] == "Nu Bank"
+    assert listed_tx.json()["transfers"][0]["to_account"] == "ARQ"
+
+    # real_available subtracts savings, in-cycle pending expenses, upcoming pending expenses,
+    # scheduled loan payments, and credit card debt
+    cc_res = client.post(
+        "/api/v1/credit-cards",
+        headers=headers,
+        json={"name": "RappiCard", "currency": "COP"},
+    )
+    assert cc_res.status_code in {200, 201}
+    cc_id = cc_res.json()["credit_card"]["id"]
+    assert (
+        client.patch(
+            f"/api/v1/credit-cards/{cc_id}",
+            headers=headers,
+            json={"current_balance": 150000},
+        ).status_code
+        == 200
+    )
+    # Pending expense inside current cycle + upcoming pending expense after cycle end
+    assert (
+        client.post(
+            "/api/v1/movements",
+            headers=headers,
+            json={
+                "type": "expense",
+                "amount": 100000,
+                "date": "2026-12-28",
+                "desc": "Smart Fit",
+                "account": "Nu Bank",
+                "status": "pending",
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/v1/movements",
+            headers=headers,
+            json={
+                "type": "expense",
+                "amount": 50000,
+                "date": "2027-01-14",
+                "desc": "Internet",
+                "account": "Nu Bank",
+                "status": "pending",
+            },
+        ).status_code
+        == 201
+    )
+    # Pending saving must NOT be counted as pending expense
+    assert (
+        client.post(
+            "/api/v1/movements",
+            headers=headers,
+            json={
+                "type": "saving",
+                "amount": 75000,
+                "date": "2026-12-28",
+                "desc": "Ahorro planeado",
+                "status": "pending",
+            },
+        ).status_code
+        == 201
+    )
+
+    s2 = client.get("/api/v1/summary?from=2026-12-10&to=2027-01-09", headers=headers).json()["summary"]
+    assert s2["pending_expense_total"] == 100000
+    assert s2["pending_saving_total"] == 75000
+    assert s2["upcoming_pending_expense_total"] == 50000
+    assert s2["all_pending_expense_total"] == 150000
+    assert s2["credit_cards_debt_total"] == 150000.0
+    expected_real = round(
+        (s2["total_liquid_balance"] - s2["savings_balance"]) - 150000 - 150000.0, 2
+    )
+    assert s2["real_available"] == expected_real
+

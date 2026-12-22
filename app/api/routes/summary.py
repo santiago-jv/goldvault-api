@@ -76,7 +76,14 @@ def create_summary_router() -> APIRouter:
             ym_out = current_year_month()
             start_d, end_d = month_date_bounds(ym_out)
 
-        rows, prior_rows, stored_accounts, stored_cards, stored_loans = await asyncio.gather(
+        (
+            rows,
+            prior_rows,
+            all_space_pending_rows,
+            stored_accounts,
+            stored_cards,
+            stored_loans,
+        ) = await asyncio.gather(
             store.list_movements(
                 auth.user_id,
                 space_id=space["id"],
@@ -93,6 +100,12 @@ def create_summary_router() -> APIRouter:
             )
             if start_d
             else asyncio.sleep(0, result=[]),
+            store.list_movements(
+                auth.user_id,
+                space_id=space["id"],
+                status=MovementStatus.PENDING,
+                limit=None,
+            ),
             store.list_accounts(auth.user_id, space["id"]),
             store.list_credit_cards(auth.user_id, space["id"]),
             store.list_loans(auth.user_id, space["id"]),
@@ -123,10 +136,12 @@ def create_summary_router() -> APIRouter:
         expense = 0
         saving = 0
         debt_payments = 0
+        adjustments_net = 0.0
         pending_income_count = 0
         pending_income_total = 0
         pending_expense_count = 0
         pending_expense_total = 0
+        pending_saving_total = 0
         by_cat_map: dict[str, int] = {}
         by_account: dict[str, int] = {}
         by_credit_card: dict[str, int] = {}
@@ -140,9 +155,11 @@ def create_summary_router() -> APIRouter:
                 if mtype == MovementType.INCOME:
                     pending_income_count += 1
                     pending_income_total += amt
-                elif mtype in {MovementType.EXPENSE, MovementType.SAVING}:
+                elif mtype == MovementType.EXPENSE:
                     pending_expense_count += 1
                     pending_expense_total += amt
+                elif mtype == MovementType.SAVING:
+                    pending_saving_total += amt
                 continue
 
             if mstatus != MovementStatus.PAID:
@@ -157,6 +174,15 @@ def create_summary_router() -> APIRouter:
                 by_cat_map[cat] = by_cat_map.get(cat, 0) + amt
             elif mtype in {MovementType.CARD_PAYMENT, MovementType.LOAN_PAYMENT}:
                 debt_payments += amt
+                continue
+            elif mtype == MovementType.ADJUSTMENT:
+                inst = m.get("installments")
+                signed_adj = (
+                    float(inst["_gv_adj_delta"])
+                    if isinstance(inst, dict) and "_gv_adj_delta" in inst
+                    else float(amt)
+                )
+                adjustments_net += signed_adj
                 continue
             else:
                 continue
@@ -269,10 +295,33 @@ def create_summary_router() -> APIRouter:
         )
         total_liquid_balance = round(sum(_acct_balance_cop_raw(a) for a in included_accounts), 2)
         excluded_balance = round(sum(_acct_balance_cop_raw(a) for a in excluded_accounts), 2)
+        credit_cards_debt_total = round(sum(debt_by_card.values()), 2)
+
+        # Open pending expenses outside the current cycle (e.g. dated after cycle end)
+        upcoming_pending_expense_total = 0
+        for pm in all_space_pending_rows:
+            if pm.get("deleted_at") or pm.get("type") != MovementType.EXPENSE:
+                continue
+            if pm.get("status") not in OPEN_PENDING_STATUSES:
+                continue
+            pdate = str(pm.get("date") or "")[:10]
+            if end_d and pdate > end_d:
+                upcoming_pending_expense_total += int(pm.get("amount", 0))
+        all_pending_expense_total = pending_expense_total + upcoming_pending_expense_total
+        real_available = round(
+            (total_liquid_balance - savings_balance)
+            - all_pending_expense_total
+            - scheduled_loan_payments_total
+            - credit_cards_debt_total,
+            2,
+        )
+
         paid_committed = expense + saving + debt_payments
         committed = round(paid_committed + scheduled_loan_payments_total, 2)
         free_cash = round(income - committed, 2)
-        projected_committed = round(committed + pending_expense_total, 2)
+        projected_committed = round(
+            committed + pending_expense_total + pending_saving_total, 2
+        )
         projected_free_cash = round((income + pending_income_total) - projected_committed, 2)
         pending_count = pending_income_count + pending_expense_count
         pending_total = pending_expense_total
@@ -291,6 +340,7 @@ def create_summary_router() -> APIRouter:
             "expense": expense,
             "saving": saving,
             "debt_payments": debt_payments,
+            "adjustments_net": round(adjustments_net, 2),
             "paid_committed": paid_committed,
             "committed": committed,
             "available": income - expense - saving,
@@ -308,6 +358,11 @@ def create_summary_router() -> APIRouter:
             "pending_income_total": pending_income_total,
             "pending_expense_count": pending_expense_count,
             "pending_expense_total": pending_expense_total,
+            "pending_saving_total": pending_saving_total,
+            "upcoming_pending_expense_total": upcoming_pending_expense_total,
+            "all_pending_expense_total": all_pending_expense_total,
+            "credit_cards_debt_total": credit_cards_debt_total,
+            "real_available": real_available,
             "by_category": by_category,
             "by_account": by_account,
             "by_credit_card": by_credit_card,

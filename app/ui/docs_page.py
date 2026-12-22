@@ -137,7 +137,7 @@ X-API-Key: gv_live_YOUR_API_KEY</pre>
           <tr><td><code>adjust_account</code></td><td>Balance reconciliation recorded as <code>type: "adjustment"</code> (never inflates expenses).</td></tr>
           <tr><td><code>list_credit_cards</code> / <code>create_credit_card</code> / <code>update_credit_card</code> / <code>pay_credit_card</code></td><td>Credit card limits, APR, cutoff/due dates, balances, and debt-reducing payments.</td></tr>
           <tr><td><code>list_loans</code> / <code>create_loan</code> / <code>update_loan</code> / <code>pay_loan</code> / <code>delete_loan</code></td><td>Loan balances, amortization schedules, installments, and extra principal payments.</td></tr>
-          <tr><td><code>create_transfer</code></td><td>Atomic transfer between two own accounts/pockets (neither income nor expense).</td></tr>
+          <tr><td><code>list_transfers</code> / <code>create_transfer</code></td><td>List or execute atomic transfers between two own accounts/pockets (neither income nor expense).</td></tr>
           <tr><td><code>get_budgets</code> / <code>upsert_budget</code></td><td>Inspect and manage category caps by month or cycle.</td></tr>
           <tr><td><code>list_recurring</code> / <code>create_recurring</code> / <code>skip_recurring</code> / <code>pay_recurring</code> / <code>delete_recurring</code></td><td>Manage recurring fixed expenses, monthly skips, and payment generation.</td></tr>
           <tr><td><code>list_goals</code> / <code>create_goal</code> / <code>update_goal</code> / <code>delete_goal</code></td><td>Track savings goals with manual <code>saved</code> override, linked account sync, or movement-based progress.</td></tr>

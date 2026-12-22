@@ -21,13 +21,61 @@ from app.services.ledger_service import (
     resolve_default_space,
     restore_account_snapshot,
     safe_hard_delete_movement,
+    sanitize_movement_for_client,
 )
 from app.types import AccountRecord, MovementRecord
-from app.validation.schemas import CreateTransferInput
+from app.validation.schemas import CreateTransferInput, is_safe_id
 
 
 def create_transfers_router() -> APIRouter:
     router = APIRouter()
+
+    @router.get("/transfers")
+    async def list_transfers(request: Request, background_tasks: BackgroundTasks) -> Response:
+        rate = get_rate(request)
+        auth, store, err = await auth_guard(request, background_tasks)
+        if err or not auth or not store:
+            return err or store_unavailable(rate)
+        raw_space = request.query_params.get("space_id")
+        if raw_space and not is_safe_id(raw_space):
+            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
+        from_date = request.query_params.get("from")
+        to_date = request.query_params.get("to")
+        raw_limit = request.query_params.get("limit")
+        limit = int(raw_limit) if raw_limit and raw_limit.isdigit() else 100
+        limit = max(1, min(limit, 500))
+
+        rows = await store.list_movements(
+            auth.user_id,
+            space_id=raw_space,
+            from_date=from_date,
+            to_date=to_date,
+            movement_type=MovementType.TRANSFER,
+            limit=limit,
+        )
+        transfers = []
+        for m in rows:
+            clean = sanitize_movement_for_client(m)
+            transfers.append(
+                {
+                    "id": clean["id"],
+                    "space_id": clean.get("space_id"),
+                    "date": clean.get("date"),
+                    "from_account": clean.get("account"),
+                    "to_account": clean.get("source"),
+                    "amount": clean.get("orig_amount")
+                    if clean.get("orig_amount") is not None
+                    else clean.get("amount"),
+                    "currency": clean.get("orig_currency") or CurrencyCode.COP,
+                    "amount_cop": clean.get("amount"),
+                    "fx_rate": clean.get("fx_rate"),
+                    "note": clean.get("desc"),
+                    "status": clean.get("status"),
+                }
+            )
+        return json_response(
+            {"ok": True, "count": len(transfers), "transfers": transfers}, 200, rate
+        )
 
     @router.post("/transfers")
     async def create_transfer(request: Request, background_tasks: BackgroundTasks) -> Response:

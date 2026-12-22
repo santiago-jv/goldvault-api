@@ -309,11 +309,13 @@ class UpdateAccountInput(StrictModel):
     yield_rate: float | None = Field(default=None, ge=0, le=100)
     excluded: bool | None = None
     notes: str | None = Field(default=None, max_length=500)
+    reason: str | None = Field(default=None, max_length=160)
+    record_adjustment: bool = True
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
 
     @model_validator(mode="after")
     def require_any_field(self) -> UpdateAccountInput:
-        if not self.model_fields_set - {"space_id"}:
+        if not self.model_fields_set - {"space_id", "reason", "record_adjustment"}:
             raise ValueError("At least one updatable account field is required")
         return self
 
