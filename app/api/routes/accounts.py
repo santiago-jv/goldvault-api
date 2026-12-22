@@ -18,6 +18,7 @@ from app.services.ledger_service import (
     find_or_materialize_account,
     resolve_default_space,
     safe_hard_delete_movement,
+    sanitize_movement_for_client,
 )
 from app.types import AccountRecord, MovementRecord
 from app.validation.schemas import (
@@ -85,6 +86,8 @@ def create_accounts_router() -> APIRouter:
             "currency": parsed.currency,
             "balance": round(parsed.balance, 2),
             "annual_rate": float(resolved_rate) if resolved_rate is not None else None,
+            "excluded": bool(parsed.excluded),
+            "notes": parsed.notes.strip() if isinstance(parsed.notes, str) and parsed.notes.strip() else None,
             "balance_as_of": parsed.balance_as_of or today_iso(),
         }
         saved = await store.upsert_account(acct_rec)
@@ -133,6 +136,14 @@ def create_accounts_router() -> APIRouter:
         if {"annual_rate", "yield_rate"} & fields_set:
             resolved_rate = parsed.annual_rate if "annual_rate" in fields_set else parsed.yield_rate
             updated["annual_rate"] = float(resolved_rate) if resolved_rate is not None else None
+        if "excluded" in fields_set and parsed.excluded is not None:
+            updated["excluded"] = bool(parsed.excluded)
+        if "notes" in fields_set:
+            updated["notes"] = (
+                parsed.notes.strip()
+                if isinstance(parsed.notes, str) and parsed.notes.strip()
+                else None
+            )
         if "name" in fields_set and parsed.name is not None:
             new_name = parsed.name.strip()
             old_name = existing["name"]
@@ -221,6 +232,8 @@ def create_accounts_router() -> APIRouter:
         if existing is None:
             return json_response({"ok": False, "error": "Account not found."}, 404, rate)
         adj_date = parsed.date or today_iso()
+        acct_ccy = str(existing.get("currency") or "COP").upper()
+        exact_abs = round(abs(parsed.amount), 2)
         mv: MovementRecord = {
             "id": generate_secure_id("mv"),
             "user_id": auth.user_id,
@@ -228,7 +241,9 @@ def create_accounts_router() -> APIRouter:
             "date": adj_date,
             "type": MovementType.ADJUSTMENT,
             "desc": parsed.reason,
-            "amount": round(abs(parsed.amount)),
+            "amount": round(exact_abs),
+            "orig_currency": acct_ccy,
+            "orig_amount": exact_abs,
             "category": None,
             "account": existing["name"],
             "payment_method": PaymentMethod.ACCOUNT,
@@ -245,7 +260,11 @@ def create_accounts_router() -> APIRouter:
             await safe_hard_delete_movement(store, auth.user_id, created_mv["id"])
             raise
         return json_response(
-            {"ok": True, "account": format_account(saved_acct), "movement": created_mv},
+            {
+                "ok": True,
+                "account": format_account(saved_acct),
+                "movement": sanitize_movement_for_client(created_mv),
+            },
             201,
             rate,
         )

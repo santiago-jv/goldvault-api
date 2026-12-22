@@ -155,6 +155,9 @@ class CreateGoalInput(StrictModel):
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
     name: str = Field(min_length=1, max_length=160)
     target: int = Field(gt=0, le=100_000_000_000)
+    saved: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    linked_account_id: str | None = Field(default=None, max_length=80)
+    account: str | None = Field(default=None, max_length=80)
 
 
 class SyncInput(StrictModel):
@@ -248,7 +251,26 @@ class UpsertGoalInput(SyncInput):
     space_id: str = Field(pattern=SAFE_ID_RE.pattern)
     name: str = Field(min_length=1, max_length=160)
     target: int = Field(ge=0, le=100_000_000_000)
+    saved: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    linked_account_id: str | None = Field(default=None, max_length=80)
+    account: str | None = Field(default=None, max_length=80)
     achieved_at: str | None = Field(default=None, max_length=40)
+
+
+class PatchGoalInput(StrictModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    target: int | None = Field(default=None, ge=0, le=100_000_000_000)
+    saved: float | None = Field(default=None, ge=0, le=100_000_000_000)
+    linked_account_id: str | None = Field(default=None, max_length=80)
+    account: str | None = Field(default=None, max_length=80)
+    achieved_at: str | None = Field(default=None, max_length=40)
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+
+    @model_validator(mode="after")
+    def require_any_field(self) -> PatchGoalInput:
+        if not self.model_fields_set - {"space_id"}:
+            raise ValueError("At least one updatable goal field is required")
+        return self
 
 
 def _default_scopes() -> list[ApiScope]:
@@ -271,6 +293,8 @@ class CreateAccountInput(StrictModel):
     balance: float = Field(default=0.0, ge=-100_000_000_000, le=100_000_000_000)
     annual_rate: float | None = Field(default=None, ge=0, le=100)
     yield_rate: float | None = Field(default=None, ge=0, le=100)
+    excluded: bool = False
+    notes: str | None = Field(default=None, max_length=500)
     balance_as_of: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
 
@@ -283,6 +307,8 @@ class UpdateAccountInput(StrictModel):
     type: AccountType | None = None
     annual_rate: float | None = Field(default=None, ge=0, le=100)
     yield_rate: float | None = Field(default=None, ge=0, le=100)
+    excluded: bool | None = None
+    notes: str | None = Field(default=None, max_length=500)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
 
     @model_validator(mode="after")

@@ -686,33 +686,78 @@ class SupabaseStore:
     async def list_goals(self, user_id: str, space_id: str | None = None) -> list[GoalRecord]:
         params = [
             ("user_id", f"eq.{user_id}"),
-            ("select", "id,user_id,space_id,name,target,achieved_at,updated_at"),
+            (
+                "select",
+                "id,user_id,space_id,name,target,saved,linked_account_id,achieved_at,updated_at",
+            ),
             ("order", "created_at.asc"),
         ]
         if space_id:
             params.append(("space_id", f"eq.{space_id}"))
-        rows: list[GoalRecord] = await self._request("GET", f"goals?{urlencode(params)}")
-        return rows
+        try:
+            rows: list[GoalRecord] = await self._request("GET", f"goals?{urlencode(params)}")
+            return rows
+        except RuntimeError as exc:
+            if "saved" in str(exc) or "linked_account_id" in str(exc):
+                legacy_params = [
+                    ("user_id", f"eq.{user_id}"),
+                    ("select", "id,user_id,space_id,name,target,achieved_at,updated_at"),
+                    ("order", "created_at.asc"),
+                ]
+                if space_id:
+                    legacy_params.append(("space_id", f"eq.{space_id}"))
+                rows = await self._request("GET", f"goals?{urlencode(legacy_params)}")
+                return rows
+            raise
 
     async def create_goal(self, goal: GoalRecord) -> GoalRecord:
-        rows: list[GoalRecord] = await self._request(
-            "POST",
-            "goals",
-            extra_headers={"Prefer": "return=representation"},
-            json_body=goal,
-        )
+        try:
+            rows: list[GoalRecord] = await self._request(
+                "POST",
+                "goals",
+                extra_headers={"Prefer": "return=representation"},
+                json_body=goal,
+            )
+        except RuntimeError as exc:
+            if "saved" in str(exc) or "linked_account_id" in str(exc):
+                legacy_goal = {
+                    k: v for k, v in goal.items() if k not in {"saved", "linked_account_id"}
+                }
+                rows = await self._request(
+                    "POST",
+                    "goals",
+                    extra_headers={"Prefer": "return=representation"},
+                    json_body=legacy_goal,
+                )
+            else:
+                raise
         if not rows:
             raise RuntimeError("Failed to persist goal record")
         return rows[0]
 
     async def upsert_goal(self, goal: GoalRecord) -> GoalRecord:
-        rows: list[GoalRecord] = await self._request(
-            "POST",
-            "goals?on_conflict=user_id,id",
-            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
-            json_body={**goal, "updated_at": _now_iso()},
-        )
-        return rows[0] if rows else goal
+        payload = {**goal, "updated_at": _now_iso()}
+        try:
+            rows: list[GoalRecord] = await self._request(
+                "POST",
+                "goals?on_conflict=user_id,id",
+                extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                json_body=payload,
+            )
+            return rows[0] if rows else goal
+        except RuntimeError as exc:
+            if "saved" in str(exc) or "linked_account_id" in str(exc):
+                legacy_payload = {
+                    k: v for k, v in payload.items() if k not in {"saved", "linked_account_id"}
+                }
+                rows = await self._request(
+                    "POST",
+                    "goals?on_conflict=user_id,id",
+                    extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                    json_body=legacy_payload,
+                )
+                return rows[0] if rows else goal
+            raise
 
     async def delete_goal(self, user_id: str, goal_id: str) -> bool:
         rows: list[dict[str, str]] = await self._request(
@@ -747,23 +792,32 @@ class SupabaseStore:
             )
             return rows[0] if rows else account
         except RuntimeError as exc:
-            if "annual_rate" in str(exc):
-                if payload.get("annual_rate") is None:
-                    legacy_payload = {k: v for k, v in payload.items() if k != "annual_rate"}
-                    rows = await self._request(
-                        "POST",
-                        "accounts?on_conflict=user_id,id",
-                        extra_headers={
-                            "Prefer": "resolution=merge-duplicates,return=representation"
-                        },
-                        json_body=legacy_payload,
-                    )
-                    return rows[0] if rows else account
+            err_str = str(exc)
+            if "annual_rate" in err_str and payload.get("annual_rate") is not None:
                 raise StorePersistenceError(
                     422,
                     "Database column accounts.annual_rate is missing. "
                     "Run the latest GoldVault SQL migration.",
                 ) from exc
+            if any(col in err_str for col in ("annual_rate", "excluded", "notes")):
+                legacy_payload = {
+                    k: v
+                    for k, v in payload.items()
+                    if not (
+                        (k == "annual_rate" and "annual_rate" in err_str)
+                        or (k == "excluded" and "excluded" in err_str)
+                        or (k == "notes" and "notes" in err_str)
+                    )
+                }
+                rows = await self._request(
+                    "POST",
+                    "accounts?on_conflict=user_id,id",
+                    extra_headers={
+                        "Prefer": "resolution=merge-duplicates,return=representation"
+                    },
+                    json_body=legacy_payload,
+                )
+                return rows[0] if rows else account
             raise
 
     async def delete_account_record(self, user_id: str, account_id: str) -> bool:

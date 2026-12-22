@@ -704,7 +704,7 @@ async def test_public_docs_and_health_with_owasp_headers() -> None:
         assert health["ok"] is True
         assert health["runtime"] == "python-fastapi"
         assert health["auth"] == "api-key"
-        assert len(health["mcp_tools"]) == 35
+        assert len(health["mcp_tools"]) == 36
 
 
 async def test_blocks_unauthenticated_and_invalid_api_keys() -> None:
@@ -1156,7 +1156,7 @@ async def test_mcp_exposes_all_23_tools_and_dispatches_new_tools() -> None:
         )
         assert listed.status_code == 200
         names = {t["name"] for t in listed.json()["result"]["tools"]}
-        assert len(names) == 35
+        assert len(names) == 36
         for expected in (
             "get_accounts",
             "create_account",

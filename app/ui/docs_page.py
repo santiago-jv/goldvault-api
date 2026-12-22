@@ -140,7 +140,7 @@ X-API-Key: gv_live_YOUR_API_KEY</pre>
           <tr><td><code>create_transfer</code></td><td>Atomic transfer between two own accounts/pockets (neither income nor expense).</td></tr>
           <tr><td><code>get_budgets</code> / <code>upsert_budget</code></td><td>Inspect and manage category caps by month or cycle.</td></tr>
           <tr><td><code>list_recurring</code> / <code>create_recurring</code> / <code>skip_recurring</code> / <code>pay_recurring</code> / <code>delete_recurring</code></td><td>Manage recurring fixed expenses, monthly skips, and payment generation.</td></tr>
-          <tr><td><code>list_goals</code> / <code>create_goal</code> / <code>delete_goal</code></td><td>Track savings goals with saved progress and completion percentage.</td></tr>
+          <tr><td><code>list_goals</code> / <code>create_goal</code> / <code>update_goal</code> / <code>delete_goal</code></td><td>Track savings goals with manual <code>saved</code> override, linked account sync, or movement-based progress.</td></tr>
           <tr><td><code>get_fx_rate</code> / <code>set_fx_rate</code></td><td>Query historical/live TRM rates or pin manual daily rates (e.g. USD/COP).</td></tr>
         </tbody>
       </table>

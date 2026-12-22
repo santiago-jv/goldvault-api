@@ -51,6 +51,7 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "create_credit_card",
     "list_goals",
     "create_goal",
+    "update_goal",
     "delete_goal",
     # P1-P3 MCP tools
     "get_accounts",
@@ -234,8 +235,34 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "create_goal",
             "title": "Create Savings Goal",
-            "description": "Creates a new savings goal with a target amount in COP.",
+            "description": (
+                "Creates a new savings goal with a target amount in COP, optional manual saved "
+                "progress, or optional linked_account_id / account to sync progress automatically."
+            ),
             "inputSchema": CreateGoalInput.model_json_schema(),
+        },
+        {
+            "name": "update_goal",
+            "title": "Update Savings Goal",
+            "description": (
+                "Updates a savings goal's name, target, manual saved progress (or null to revert "
+                "to movement-based tracking), linked_account_id / account, or achieved_at."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "string", "description": "Goal ID to update"},
+                    "name": {"type": "string"},
+                    "target": {"type": "integer"},
+                    "saved": {"type": ["number", "null"]},
+                    "linked_account_id": {"type": ["string", "null"]},
+                    "account": {"type": ["string", "null"]},
+                    "achieved_at": {"type": ["string", "null"]},
+                    "space_id": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
         },
         {
             "name": "delete_goal",
@@ -295,6 +322,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     },
                     "annual_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
                     "yield_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "excluded": {"type": "boolean"},
+                    "notes": {"type": ["string", "null"]},
                     "space_id": {"type": "string"},
                 },
                 "additionalProperties": False,
@@ -620,6 +649,10 @@ async def _dispatch_tool(
         method, path = "GET", f"/api/v1/goals{suffix}"
     elif tool_name == "create_goal":
         method, path, body = "POST", "/api/v1/goals", args
+    elif tool_name == "update_goal":
+        goal_id = str(args.get("id", ""))
+        body = {k: v for k, v in args.items() if k != "id"}
+        method, path = "PATCH", f"/api/v1/goals/{quote(goal_id, safe='')}"
     elif tool_name == "delete_goal":
         goal_id = str(args.get("id", ""))
         method, path = "DELETE", f"/api/v1/goals/{quote(goal_id, safe='')}"

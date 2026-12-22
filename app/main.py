@@ -40,6 +40,7 @@ from app.validation.schemas import (
     CreateWebhookInput,
     ListMovementsQuery,
     PatchBudgetInput,
+    PatchGoalInput,
     PatchSpaceInput,
     PayCreditCardInput,
     PayLoanInput,
@@ -88,6 +89,7 @@ _OPENAPI_SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     CreateFxRateInput,
     CreateGoalInput,
     UpsertGoalInput,
+    PatchGoalInput,
     CreateWebhookInput,
     CreateFeedbackInput,
 )
@@ -120,6 +122,7 @@ _REQUEST_BODY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
     ("/api/v1/movements/{movement_id}", "put"): UpsertMovementInput,
     ("/api/v1/goals", "post"): CreateGoalInput,
     ("/api/v1/goals/{goal_id}", "put"): UpsertGoalInput,
+    ("/api/v1/goals/{goal_id}", "patch"): PatchGoalInput,
     ("/api/v1/feedback", "post"): CreateFeedbackInput,
 }
 

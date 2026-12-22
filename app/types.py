@@ -145,6 +145,8 @@ class GoalRecord(TypedDict, total=False):
     space_id: str
     name: str
     target: int
+    saved: float | None
+    linked_account_id: str | None
     achieved_at: str | None
     updated_at: str
 
@@ -158,6 +160,8 @@ class AccountRecord(TypedDict, total=False):
     currency: str
     balance: float
     annual_rate: float | None
+    excluded: bool
+    notes: str | None
     balance_as_of: str | None
     created_at: str
     updated_at: str

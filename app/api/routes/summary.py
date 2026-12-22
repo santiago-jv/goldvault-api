@@ -240,8 +240,11 @@ def create_summary_router() -> APIRouter:
                 return bal * fx_rate_used
             return bal
 
+        included_accounts = [a for a in stored_accounts if not a.get("excluded")]
+        excluded_accounts = [a for a in stored_accounts if a.get("excluded")]
+
         liquid_balance_by_currency: dict[str, float] = {}
-        for acct in stored_accounts:
+        for acct in included_accounts:
             cur = str(acct.get("currency", CurrencyCode.COP)).upper()
             liquid_balance_by_currency[cur] = round(
                 liquid_balance_by_currency.get(cur, 0.0) + float(acct.get("balance", 0)), 2
@@ -251,7 +254,7 @@ def create_summary_router() -> APIRouter:
         pockets_balance = round(
             sum(
                 _acct_balance_cop_raw(a)
-                for a in stored_accounts
+                for a in included_accounts
                 if a.get("type") == AccountType.POCKET
             ),
             2,
@@ -259,12 +262,13 @@ def create_summary_router() -> APIRouter:
         savings_balance = round(
             sum(
                 _acct_balance_cop_raw(a)
-                for a in stored_accounts
+                for a in included_accounts
                 if a.get("type") in SAVINGS_ACCOUNT_TYPES
             ),
             2,
         )
-        total_liquid_balance = round(sum(_acct_balance_cop_raw(a) for a in stored_accounts), 2)
+        total_liquid_balance = round(sum(_acct_balance_cop_raw(a) for a in included_accounts), 2)
+        excluded_balance = round(sum(_acct_balance_cop_raw(a) for a in excluded_accounts), 2)
         paid_committed = expense + saving + debt_payments
         committed = round(paid_committed + scheduled_loan_payments_total, 2)
         free_cash = round(income - committed, 2)
@@ -313,6 +317,7 @@ def create_summary_router() -> APIRouter:
             "savings_balance": savings_balance,
             "pockets_balance": pockets_balance,
             "total_liquid_balance": total_liquid_balance,
+            "excluded_balance": excluded_balance,
             "liquid_balance_by_currency": liquid_balance_by_currency,
             "fx_rate_used": fx_rate_used,
         }

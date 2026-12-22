@@ -5,7 +5,6 @@ import contextlib
 from app.api.finance_helpers import add_months_ym, normalize_text, slugify_id
 from app.domain.enums import (
     DEFAULT_CATEGORY_NAME,
-    DEFAULT_FALLBACK_ACCOUNT,
     DEFAULT_FALLBACK_CREDIT_CARD,
     DEFAULT_INCOME_SOURCE,
     DEFAULT_USD_COP_RATE,
@@ -33,12 +32,17 @@ _CARD_DELTA_KEY = "_gv_card_delta"
 
 
 def sanitize_movement_for_client(mv: MovementRecord) -> MovementRecord:
-    """Strips internal ledger bookkeeping keys from movement JSON responses."""
-    inst = mv.get("installments")
-    if not isinstance(inst, dict) or _CARD_DELTA_KEY not in inst:
-        return mv
-    cleaned = {k: v for k, v in inst.items() if k != _CARD_DELTA_KEY}
-    return {**mv, "installments": cleaned or None}
+    """Strips internal ledger bookkeeping keys and preserves decimal centavos on adjustments."""
+    out: MovementRecord = {**mv}
+    inst = out.get("installments")
+    if isinstance(inst, dict) and _CARD_DELTA_KEY in inst:
+        cleaned = {k: v for k, v in inst.items() if k != _CARD_DELTA_KEY}
+        out["installments"] = cleaned or None
+    orig_amt = out.get("orig_amount")
+    if out.get("type") == MovementType.ADJUSTMENT and orig_amt is not None:
+        exact = round(float(orig_amt), 2)
+        out["amount"] = exact  # type: ignore[typeddict-item]
+    return out
 
 
 def resolve_default_space(
@@ -421,9 +425,9 @@ async def create_single_movement(
         if inp.type == MovementType.INCOME
         else (PaymentMethod.CREDIT_CARD if has_card_shorthand else inp.payment_method)
     )
-    space_accounts = space.get("accounts") or []
     space_cards = space.get("credit_cards") or []
     space_sources = space.get("sources") or []
+    resolved_account: str | None
     resolved_source: str | None
 
     if inp.type == MovementType.CARD_PAYMENT:
@@ -498,9 +502,7 @@ async def create_single_movement(
                 False,
                 "Origin is required for expenses: specify account or credit_card.",
             )
-        resolved_account = raw_acct or (
-            space_accounts[0] if space_accounts else DEFAULT_FALLBACK_ACCOUNT
-        )
+        resolved_account = raw_acct or None
         resolved_source = (
             inp.source
             if inp.source is not None
@@ -570,7 +572,11 @@ async def create_single_movement(
         try:
             for r in created_rows:
                 persisted_rows.append(await store.create_movement(r))
-            if resolved_method == PaymentMethod.CREDIT_CARD and inp.status == MovementStatus.PAID:
+            if (
+                resolved_method == PaymentMethod.CREDIT_CARD
+                and inp.status == MovementStatus.PAID
+                and resolved_account
+            ):
                 card = await find_or_materialize_card(store, user_id, space, resolved_account)
                 if card is not None:
                     await store.upsert_credit_card(
