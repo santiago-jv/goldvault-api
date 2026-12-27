@@ -99,7 +99,7 @@ MCP Streamable HTTP client config:
 7. **Savings Pockets (`type: "pocket"`), Excluded Accounts & `Disponible real`:**
    - Pockets/vaults ("Bolsillos") support `annual_rate` (% E.A., e.g. `11.5`). The API automatically returns `estimated_monthly_yield` and rolls pockets into both `pockets_balance` and `savings_balance` in `/summary`.
    - Accounts holding third-party or non-spendable funds can set `excluded: true` and `notes` (up to 500 chars); they are excluded from `total_liquid_balance`, `savings_balance`, `pockets_balance`, and `real_available` (reported separately in `excluded_balance`).
-   - `/summary` returns `real_available` (`Disponible real`): liquid non-savings, non-excluded COP balance minus all open pending expenses (in-cycle + upcoming), scheduled loan installments in the cycle, and active credit card debt.
+   - `/summary` returns `real_available` (`Disponible real`): liquid non-savings, non-excluded COP balance minus open pending expenses dated inside the cycle, loan installments NOT covered by an earmarked pocket (`uncovered_loan_payments_total`), and active credit card debt. Set `earmarked_loan_id` (loan id or name) on a savings/pocket account that backs an installment so it is not deducted twice (accounts named with `"cuota"` also match automatically when unset).
 8. **Custom Billing Cycles:**
    - Respect the space's `cycle_start_day` (e.g. `10` = 10th to 9th). Prefer `cycle=YYYY-MM` or explicit `from`/`to` dates on `/summary` and `/movements`.
 9. **Multi-Currency (COP/USD):**
@@ -119,7 +119,7 @@ MCP Streamable HTTP client config:
 | Incremental sync of changes/deletions | `list_movements` | `GET /api/v1/movements` | `updated_since` (ISO) |
 | Record an expense from a bank/pocket | `create_movement` | `POST /api/v1/movements` | `type="expense"`, `amount`, **`account`**, `category`, `idempotency_key` |
 | Record a credit card purchase (or installments) | `create_movement` | `POST /api/v1/movements` | `type="expense"`, `amount`, **`credit_card`**, optional `installments: {count, first_due_ym}` |
-| Record income or saving | `create_movement` | `POST /api/v1/movements` | `type="income"|"saving"`, `amount`, `account`, `source` |
+| Record income or saving | `create_movement` | `POST /api/v1/movements` | `type="income"|"saving"`, `amount`, `account`, optional `destination`/`pocket_id` (for `saving` to credit pocket without reducing total liquidity) |
 | Bulk import safely | — | `POST /api/v1/movements/batch` | `{items: [...]}` (pre-validated; supports `?dry_run=true`) |
 | Edit movement / mark paid | `update_movement` | `PATCH /api/v1/movements/{id}` | `id`, fields (`status`, `due_date`, etc.) |
 | Soft-delete movement | `delete_movement` | `DELETE /api/v1/movements/{id}` | `id` |

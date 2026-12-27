@@ -17,7 +17,7 @@ globs:
 2. **Savings Pockets (`AccountType.POCKET`), Excluded Accounts & Custody Notes**:
    - Pockets support `annual_rate` (% E.A., alias `yield_rate`) and expose `estimated_monthly_yield` computed via monthly effective rate `(1 + EA/100)^(1/12) - 1`.
    - Accounts support `excluded: bool` and `notes` (max 500 chars). Excluded accounts are omitted from `total_liquid_balance`, `savings_balance`, `pockets_balance`, and `real_available`, and reported separately in `excluded_balance`.
-   - `/summary` reports `real_available` (`liquid_non_savings - all_open_pending_expenses - scheduled_loan_payments - credit_cards_debt`), `pockets_balance` (pockets only), and includes both `savings` and `pocket` accounts in `savings_balance`.
+   - `/summary` reports `real_available` (`liquid_non_savings - in_cycle_pending_expenses - uncovered_loan_payments - credit_cards_debt`, where covered loan payments come from savings/pocket accounts with `earmarked_loan_id`), `pockets_balance` (pockets only), and includes both `savings` and `pocket` accounts in `savings_balance`.
 
 3. **Atomic Movement-First Persistence, Signed Adjustments & Rollback**:
    - On `/transfers`, `/credit-cards/{id}/payments`, `/loans/{id}/payments`, `/accounts/{id}/adjustments`, `/movements`, and `/movements/batch`, ALWAYS persist the movement record FIRST before updating account/card/loan balances.

@@ -90,6 +90,7 @@ def create_accounts_router() -> APIRouter:
             "notes": parsed.notes.strip()
             if isinstance(parsed.notes, str) and parsed.notes.strip()
             else None,
+            "earmarked_loan_id": (parsed.earmarked_loan_id or "").strip() or None,
             "balance_as_of": parsed.balance_as_of or today_iso(),
         }
         saved = await store.upsert_account(acct_rec)
@@ -150,6 +151,8 @@ def create_accounts_router() -> APIRouter:
                 if isinstance(parsed.notes, str) and parsed.notes.strip()
                 else None
             )
+        if "earmarked_loan_id" in fields_set:
+            updated["earmarked_loan_id"] = (parsed.earmarked_loan_id or "").strip() or None
         if "name" in fields_set and parsed.name is not None:
             new_name = parsed.name.strip()
             old_name = existing["name"]

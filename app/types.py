@@ -162,6 +162,7 @@ class AccountRecord(TypedDict, total=False):
     annual_rate: float | None
     excluded: bool
     notes: str | None
+    earmarked_loan_id: str | None
     balance_as_of: str | None
     created_at: str
     updated_at: str

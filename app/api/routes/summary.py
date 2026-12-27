@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Request
@@ -13,7 +14,12 @@ from app.api.dependencies import (
     store_unavailable,
     today_iso,
 )
-from app.api.finance_helpers import active_cycle_bounds, build_loan_schedule, cycle_date_bounds
+from app.api.finance_helpers import (
+    active_cycle_bounds,
+    build_loan_schedule,
+    cycle_date_bounds,
+    normalize_text,
+)
 from app.data.supabase_store import month_date_bounds
 from app.domain.enums import (
     DEFAULT_CATEGORY_NAME,
@@ -308,10 +314,55 @@ def create_summary_router() -> APIRouter:
             if end_d and pdate > end_d:
                 upcoming_pending_expense_total += int(pm.get("amount", 0))
         all_pending_expense_total = pending_expense_total + upcoming_pending_expense_total
+
+        # Savings pockets that back a specific loan installment already left the spendable
+        # pool via savings_balance, so that installment must not be subtracted a second time.
+        loan_ref_to_id: dict[str, str] = {}
+        for ln in stored_loans:
+            loan_ref_to_id[str(ln["id"])] = str(ln["id"])
+            loan_ref_to_id[normalize_text(str(ln["name"]))] = str(ln["id"])
+        earmarked_by_loan: dict[str, float] = {}
+        unassigned_cuota_pool = 0.0
+        for acct in included_accounts:
+            if acct.get("type") not in SAVINGS_ACCOUNT_TYPES:
+                continue
+            bal_cop = max(0.0, _acct_balance_cop_raw(acct))
+            ref = str(acct.get("earmarked_loan_id") or "").strip()
+            if ref:
+                if normalize_text(ref) in {"none", "__none__"}:
+                    continue
+                target_loan = loan_ref_to_id.get(ref) or loan_ref_to_id.get(normalize_text(ref))
+                if target_loan:
+                    earmarked_by_loan[target_loan] = (
+                        earmarked_by_loan.get(target_loan, 0.0) + bal_cop
+                    )
+            else:
+                tokens = re.split(r"[^a-z0-9]+", normalize_text(str(acct.get("name") or "")))
+                if "cuota" in tokens:
+                    unassigned_cuota_pool += bal_cop
+
+        due_by_loan: dict[str, float] = {}
+        for item in scheduled_loan_payments:
+            lid = str(item["loan_id"])
+            due_by_loan[lid] = due_by_loan.get(lid, 0.0) + float(item["amount"])
+
+        covered_total = 0.0
+        remaining_pool = unassigned_cuota_pool
+        for lid, due in due_by_loan.items():
+            explicit_cov = min(due, earmarked_by_loan.get(lid, 0.0))
+            still_due = max(0.0, due - explicit_cov)
+            pool_cov = min(still_due, remaining_pool)
+            remaining_pool -= pool_cov
+            covered_total += explicit_cov + pool_cov
+
+        savings_earmarked_for_loans = round(covered_total, 2)
+        uncovered_loan_payments_total = round(
+            max(0.0, scheduled_loan_payments_total - savings_earmarked_for_loans), 2
+        )
         real_available = round(
             (total_liquid_balance - savings_balance)
-            - all_pending_expense_total
-            - scheduled_loan_payments_total
+            - pending_expense_total
+            - uncovered_loan_payments_total
             - credit_cards_debt_total,
             2,
         )
@@ -360,6 +411,8 @@ def create_summary_router() -> APIRouter:
             "upcoming_pending_expense_total": upcoming_pending_expense_total,
             "all_pending_expense_total": all_pending_expense_total,
             "credit_cards_debt_total": credit_cards_debt_total,
+            "savings_earmarked_for_loans": savings_earmarked_for_loans,
+            "uncovered_loan_payments_total": uncovered_loan_payments_total,
             "real_available": real_available,
             "by_category": by_category,
             "by_account": by_account,

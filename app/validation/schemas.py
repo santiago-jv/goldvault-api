@@ -74,6 +74,8 @@ class CreateMovementInput(StrictModel):
     account: str | None = Field(default=None, max_length=160)
     payment_method: PaymentMethod = PaymentMethod.ACCOUNT
     credit_card: str | None = Field(default=None, max_length=160)
+    destination: str | None = Field(default=None, max_length=160)
+    pocket_id: str | None = Field(default=None, max_length=160)
     source: str | None = Field(default=None, max_length=160)
     external_ref: str | None = Field(default=None, max_length=160)
     idempotency_key: str | None = Field(default=None, max_length=160)
@@ -110,6 +112,8 @@ class UpdateMovementInput(StrictModel):
     category: str | None = Field(default=None, max_length=80)
     account: str | None = Field(default=None, max_length=80)
     payment_method: PaymentMethod | None = None
+    destination: str | None = Field(default=None, max_length=160)
+    pocket_id: str | None = Field(default=None, max_length=160)
     source: str | None = Field(default=None, max_length=80)
     external_ref: str | None = Field(default=None, max_length=160)
     goal_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
@@ -227,6 +231,8 @@ class UpsertMovementInput(SyncInput):
     category: str | None = Field(default=None, max_length=80)
     account: str | None = Field(default=None, max_length=80)
     payment_method: PaymentMethod = PaymentMethod.ACCOUNT
+    destination: str | None = Field(default=None, max_length=160)
+    pocket_id: str | None = Field(default=None, max_length=160)
     source: str | None = Field(default=None, max_length=80)
     external_ref: str | None = Field(default=None, max_length=160)
     goal_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
@@ -296,6 +302,7 @@ class CreateAccountInput(StrictModel):
     yield_rate: float | None = Field(default=None, ge=0, le=100)
     excluded: bool = False
     notes: str | None = Field(default=None, max_length=500)
+    earmarked_loan_id: str | None = Field(default=None, max_length=80)
     balance_as_of: str | None = Field(default=None, pattern=ISO_DATE_RE.pattern)
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
 
@@ -310,6 +317,7 @@ class UpdateAccountInput(StrictModel):
     yield_rate: float | None = Field(default=None, ge=0, le=100)
     excluded: bool | None = None
     notes: str | None = Field(default=None, max_length=500)
+    earmarked_loan_id: str | None = Field(default=None, max_length=80)
     reason: str | None = Field(default=None, max_length=160)
     record_adjustment: bool = True
     space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)

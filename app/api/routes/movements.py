@@ -37,6 +37,7 @@ from app.validation.schemas import (
 _BALANCE_IMPACT_FIELDS = (
     "amount",
     "account",
+    "source",
     "payment_method",
     "type",
     "status",
@@ -334,6 +335,11 @@ def create_movements_router() -> APIRouter:
         space = resolve_default_space(spaces, d.space_id)
         if not space:
             return json_response({"ok": False, "error": "Space not found."}, 404, rate)
+        effective_source = (
+            (d.destination or d.pocket_id or d.source)
+            if d.type == MovementType.SAVING
+            else d.source
+        )
         mov_payload: MovementRecord = {
             "deleted_at": None,
             "id": clean_id,
@@ -349,7 +355,7 @@ def create_movements_router() -> APIRouter:
             "payment_method": d.payment_method,
             "status": d.status,
             "goal_id": d.goal_id,
-            "source": d.source,
+            "source": effective_source,
             "external_ref": d.external_ref,
             "orig_currency": d.orig_currency,
             "orig_amount": d.orig_amount,
@@ -379,7 +385,9 @@ def create_movements_router() -> APIRouter:
             WebhookEvent.MOVEMENT_UPDATED,
             dict(saved),
         )
-        return json_response({"ok": True, "movement": saved}, 200, rate)
+        return json_response(
+            {"ok": True, "movement": sanitize_movement_for_client(saved)}, 200, rate
+        )
 
     @router.patch("/movements/{movement_id}")
     async def patch_movement(
@@ -402,6 +410,11 @@ def create_movements_router() -> APIRouter:
             return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
         patch_data = parsed.model_dump(exclude_unset=True)
         effective_type = patch_data.get("type", before_mv.get("type"))
+        has_dest = "destination" in patch_data or "pocket_id" in patch_data
+        dest_val = patch_data.pop("destination", None)
+        pocket_val = patch_data.pop("pocket_id", None)
+        if has_dest and effective_type == MovementType.SAVING:
+            patch_data["source"] = dest_val if dest_val is not None else pocket_val
         if (
             effective_type == MovementType.EXPENSE
             and "account" in patch_data
@@ -420,10 +433,7 @@ def create_movements_router() -> APIRouter:
         updated = await store.update_movement(auth.user_id, clean_id, patch_data)
         if not updated:
             return json_response({"ok": False, "error": "Movement not found."}, 404, rate)
-        if any(
-            before_mv.get(k) != updated.get(k)
-            for k in ("status", "amount", "account", "payment_method", "type", "date")
-        ):
+        if any(before_mv.get(k) != updated.get(k) for k in _BALANCE_IMPACT_FIELDS):
             spaces = await store.list_spaces(auth.user_id)
             space = resolve_default_space(spaces, before_mv.get("space_id"))
             if space:

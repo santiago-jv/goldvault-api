@@ -1,4 +1,4 @@
-# GoldVault API & MCP (`v2.3.0`)
+# GoldVault API & MCP (`v2.3.1`)
 
 Multi-tenant personal finance ledger backend built with **Python + FastAPI + Pydantic v2 + httpx** targeting **Vercel Fluid Compute** and backed by **Supabase (PostgreSQL)**.
 
@@ -27,6 +27,7 @@ Run these idempotent SQL migrations in the Supabase SQL Editor (in order):
 3. [`migrations/20261220_growth_retention_feedback.sql`](migrations/20261220_growth_retention_feedback.sql)
 4. [`migrations/20261220_push_subscriptions.sql`](migrations/20261220_push_subscriptions.sql)
 5. [`migrations/20261222_accounts_goals_enhancements.sql`](migrations/20261222_accounts_goals_enhancements.sql)
+6. [`migrations/20261227_account_earmarked_loan.sql`](migrations/20261227_account_earmarked_loan.sql)
 
 ## Local Development & Verification
 

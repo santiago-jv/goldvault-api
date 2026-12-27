@@ -8,8 +8,11 @@ These 12 invariants define how GoldVault models personal finance. Both `goldvaul
 
 1. **Primary Hero Headline — `Disponible real` (`real_available`)**
    - When the user has non-excluded accounts with non-zero balances AND is viewing the **current active cycle**, the headline figure is real spendable money right now:
-     `real_available = round(liquid_non_savings_cop - all_open_pending_expenses_cop - scheduled_cycle_loan_installments_cop - active_credit_card_debt_cop)`
-   - It deducts savings (`savings` + `pocket`), in-cycle open pending expenses (`pending` + `planned`), upcoming open pending expenses dated after the cycle cutoff (`upcoming_pending_expense_total`), scheduled loan installments due in the active cycle, and positive credit card `current_balance`s.
+     `real_available = round(liquid_non_savings_cop - pending_expenses_in_cycle_cop - uncovered_loan_installments_cop - active_credit_card_debt_cop)`
+   - `liquid_non_savings` excludes `savings` + `pocket` accounts (already set aside) and `excluded` accounts.
+   - Only open pending expenses (`pending` + `planned`) dated **inside the active cycle** are deducted. Pendings dated after the cycle end (`upcoming_pending_expense_total`) are informational and NEVER move the headline.
+   - **No double deduction of installments**: `uncovered_loan_installments = scheduled_loan_payments_total - savings_earmarked_for_loans`, where each loan's covered amount is `min(installment_due_in_cycle, earmarked_balance)`. A `savings`/`pocket` account backs an installment either explicitly via `earmarked_loan_id` (loan id or name) or automatically via name-based fallback when `earmarked_loan_id` is unset and its normalized name contains the token `"cuota"`. A pocket backing an installment already left the spendable pool via `savings_balance`.
+   - Positive credit card `current_balance`s (all cards, dated or not) are deducted in full.
    - When no tracked account balances exist (or when browsing a historical/future cycle in the client), fall back to cycle cash-flow projection (`projected_free_cash`).
 
 2. **Custom Financial Cycles (`cycle_start_day` 1–28) & Carryover**
@@ -38,6 +41,8 @@ These 12 invariants define how GoldVault models personal finance. Both `goldvaul
    - Excluded accounts are omitted from `total_liquid_balance`, `savings_balance`, `pockets_balance`, and `real_available`, and reported separately in `excluded_balance`.
 
 8. **Savings Pockets (`pocket`) & Yield (`annual_rate` % E.A.)**
+   - A `savings`/`pocket` account may set `earmarked_loan_id` (loan id or name) to declare that it backs a loan installment (see rule 1). Unset accounts whose name contains `"cuota"` act as an automatic fallback pool.
+   - `saving` movements support a destination pocket (`destination` / `pocket_id` / `source`, or auto-route to the goal's linked account / non-`"cuota"` savings pocket when originating from a non-savings account) so recording a saving keeps `total_liquid_balance` unchanged and increases `savings_balance`.
    - `pocket` and `savings` accounts support `annual_rate` (% E.A.) with monthly effective yield `balance * ((1 + EA/100)^(1/12) - 1)`.
    - Both `savings` and `pocket` roll into `savings_balance` (and are subtracted from spendable `real_available`); `pockets_balance` isolates `pocket` accounts.
 

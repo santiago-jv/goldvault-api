@@ -321,6 +321,7 @@ def format_account(rec: AccountRecord) -> dict[str, Any]:
         "estimated_monthly_yield": _compute_monthly_yield(balance, annual_rate),
         "excluded": bool(rec.get("excluded", False)),
         "notes": rec.get("notes"),
+        "earmarked_loan_id": rec.get("earmarked_loan_id"),
         "balance_as_of": rec.get("balance_as_of"),
     }
 

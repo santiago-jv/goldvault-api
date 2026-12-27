@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 
 from app.api.finance_helpers import add_months_ym, normalize_text, slugify_id
 from app.domain.enums import (
@@ -8,6 +9,7 @@ from app.domain.enums import (
     DEFAULT_FALLBACK_CREDIT_CARD,
     DEFAULT_INCOME_SOURCE,
     DEFAULT_USD_COP_RATE,
+    SAVINGS_ACCOUNT_TYPES,
     AccountType,
     CurrencyCode,
     MovementStatus,
@@ -52,7 +54,17 @@ def sanitize_movement_for_client(mv: MovementRecord) -> MovementRecord:
         elif orig_amt is not None:
             exact = round(float(orig_amt), 2)
             out["amount"] = exact  # type: ignore[typeddict-item]
+    elif out.get("type") == MovementType.SAVING and out.get("source"):
+        out["destination"] = out["source"]  # type: ignore[typeddict-unknown-key]
     return out
+
+
+def _is_cuota_earmarked_account(acct: AccountRecord) -> bool:
+    ref = str(acct.get("earmarked_loan_id") or "").strip()
+    if ref and normalize_text(ref) not in {"none", "__none__"}:
+        return True
+    tokens = re.split(r"[^a-z0-9]+", normalize_text(str(acct.get("name") or "")))
+    return "cuota" in tokens
 
 
 def resolve_default_space(
@@ -389,11 +401,54 @@ async def apply_movement_balance_effect(
         )
         return
 
-    if pm == PaymentMethod.ACCOUNT and mtype in {
-        MovementType.INCOME,
-        MovementType.EXPENSE,
-        MovementType.SAVING,
-    }:
+    if pm == PaymentMethod.ACCOUNT and mtype == MovementType.SAVING:
+        stored = await store.list_accounts(user_id, space["id"])
+        origin_match = next(
+            (a for a in stored if normalize_text(a["name"]) == normalize_text(account_name)),
+            None,
+        )
+        prev_from_sav: AccountRecord | None = None
+        saved_from_sav: AccountRecord | None = None
+        if origin_match is not None:
+            acct_ccy = (origin_match.get("currency") or CurrencyCode.COP).upper()
+            effective_amt = await _convert_amount_for_currency(
+                store, user_id, mov_date, amount_cop, acct_ccy, orig_ccy, orig_amt, fx_val
+            )
+            prev_from_sav = dict(origin_match)  # type: ignore[assignment]
+            saved_from_sav = await store.upsert_account(
+                {
+                    **origin_match,
+                    "balance": round(
+                        float(origin_match.get("balance", 0)) - sign * effective_amt, 2
+                    ),
+                    "balance_as_of": mov_date,
+                }
+            )
+        dest_name = (mv.get("source") or "").strip()
+        if dest_name and normalize_text(dest_name) != normalize_text(account_name):
+            is_usd_tx = orig_amt is not None and orig_ccy == CurrencyCode.USD
+            try:
+                await adjust_or_materialize_account_balance(
+                    store,
+                    user_id,
+                    space,
+                    dest_name,
+                    sign * amount_cop,
+                    mov_date,
+                    delta_usd=(
+                        sign * float(orig_amt) if is_usd_tx and orig_amt is not None else None
+                    ),
+                    fx_rate=fx_val,
+                )
+            except Exception:
+                if saved_from_sav is not None:
+                    await restore_account_snapshot(
+                        store, user_id, prev_from_sav, saved_from_sav["id"]
+                    )
+                raise
+        return
+
+    if pm == PaymentMethod.ACCOUNT and mtype in {MovementType.INCOME, MovementType.EXPENSE}:
         stored = await store.list_accounts(user_id, space["id"])
         target = normalize_text(account_name)
         match = next((a for a in stored if normalize_text(a["name"]) == target), None)
@@ -539,15 +594,131 @@ async def create_single_movement(
                 "Origin is required for expenses: specify account or credit_card.",
             )
         resolved_account = raw_acct or None
-        resolved_source = (
-            inp.source
-            if inp.source is not None
-            else (
-                (space_sources[0] if space_sources else DEFAULT_INCOME_SOURCE)
-                if inp.type == MovementType.INCOME
-                else None
+        if inp.type == MovementType.SAVING:
+            raw_dest = (inp.destination or inp.pocket_id or inp.source or "").strip()
+            if raw_dest:
+                dest_obj = await find_or_materialize_account(store, user_id, space, raw_dest)
+                if dest_obj is None:
+                    if (inp.pocket_id or "").strip() or raw_dest.startswith("acc_"):
+                        return (
+                            404,
+                            {},
+                            None,
+                            False,
+                            f'Destination pocket "{raw_dest}" not found in this space.',
+                        )
+                    if resolved_account and normalize_text(raw_dest) == normalize_text(
+                        resolved_account
+                    ):
+                        return (
+                            400,
+                            {},
+                            None,
+                            False,
+                            "Origin and destination accounts must be different.",
+                        )
+                    if not dry_run:
+                        norm_dest = normalize_text(raw_dest)
+                        inferred_type = (
+                            AccountType.POCKET
+                            if any(w in norm_dest for w in ("bolsillo", "pocket", "boveda"))
+                            else AccountType.SAVINGS
+                        )
+                        await store.upsert_account(
+                            {
+                                "id": slugify_id("acc", raw_dest),
+                                "user_id": user_id,
+                                "space_id": space["id"],
+                                "name": raw_dest,
+                                "type": inferred_type,
+                                "currency": CurrencyCode.COP,
+                                "balance": 0.0,
+                                "balance_as_of": mov_date,
+                            }
+                        )
+                    resolved_source = raw_dest
+                else:
+                    if resolved_account and normalize_text(dest_obj["name"]) == normalize_text(
+                        resolved_account
+                    ):
+                        return (
+                            400,
+                            {},
+                            None,
+                            False,
+                            "Origin and destination accounts must be different.",
+                        )
+                    resolved_source = dest_obj["name"]
+            else:
+                resolved_source = None
+                stored_accts = await store.list_accounts(user_id, space["id"])
+                if inp.goal_id:
+                    goals = await store.list_goals(user_id, space["id"])
+                    target_goal = next((g for g in goals if g.get("id") == inp.goal_id), None)
+                    linked_ref = (
+                        str(target_goal.get("linked_account_id") or "").strip()
+                        if target_goal
+                        else ""
+                    )
+                    if linked_ref:
+                        norm_linked = normalize_text(linked_ref)
+                        linked_acct = next(
+                            (
+                                a
+                                for a in stored_accts
+                                if a.get("id") == linked_ref
+                                or normalize_text(a.get("name") or "") == norm_linked
+                            ),
+                            None,
+                        )
+                        if linked_acct is not None and (
+                            not resolved_account
+                            or normalize_text(linked_acct["name"])
+                            != normalize_text(resolved_account)
+                        ):
+                            resolved_source = linked_acct["name"]
+                if resolved_source is None and resolved_account:
+                    origin_acct = next(
+                        (
+                            a
+                            for a in stored_accts
+                            if normalize_text(a.get("name") or "")
+                            == normalize_text(resolved_account)
+                        ),
+                        None,
+                    )
+                    origin_is_savings = (
+                        origin_acct is not None and origin_acct.get("type") in SAVINGS_ACCOUNT_TYPES
+                    )
+                    if not origin_is_savings:
+                        savings_candidates = [
+                            a
+                            for a in stored_accts
+                            if not a.get("excluded")
+                            and a.get("type") in SAVINGS_ACCOUNT_TYPES
+                            and normalize_text(a.get("name") or "")
+                            != normalize_text(resolved_account)
+                        ]
+                        preferred = [
+                            a for a in savings_candidates if not _is_cuota_earmarked_account(a)
+                        ]
+                        chosen = (
+                            preferred[0]
+                            if preferred
+                            else (savings_candidates[0] if savings_candidates else None)
+                        )
+                        if chosen is not None:
+                            resolved_source = chosen["name"]
+        else:
+            resolved_source = (
+                inp.source
+                if inp.source is not None
+                else (
+                    (space_sources[0] if space_sources else DEFAULT_INCOME_SOURCE)
+                    if inp.type == MovementType.INCOME
+                    else None
+                )
             )
-        )
 
     if inp.installments is not None:
         count = inp.installments.count

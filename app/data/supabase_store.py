@@ -57,6 +57,48 @@ _LEGACY_MOVEMENT_COLS = (
 _NEW_MOVEMENT_KEYS = {"due_date", "external_ref", "idempotency_key", "installments", "deleted_at"}
 _GV_META_TYPE = "_gv_type"
 _GV_META_STATUS = "_gv_status"
+_GV_ACCT_META_PREFIX = "\n<!--gv_acct_meta:"
+_GV_ACCT_META_SUFFIX = "-->"
+
+
+def _pack_legacy_account(account: dict[str, Any]) -> dict[str, Any]:
+    """Encodes earmarked_loan_id inside notes if accounts.earmarked_loan_id column does not exist yet."""
+    packed = dict(account)
+    earmarked = str(packed.pop("earmarked_loan_id", None) or "").strip()
+    raw_notes = str(packed.get("notes") or "")
+    if _GV_ACCT_META_PREFIX in raw_notes:
+        raw_notes = raw_notes.split(_GV_ACCT_META_PREFIX, 1)[0]
+    if earmarked:
+        meta = {"earmarked_loan_id": earmarked}
+        packed["notes"] = (
+            f"{raw_notes}{_GV_ACCT_META_PREFIX}{json.dumps(meta)}{_GV_ACCT_META_SUFFIX}"
+        )
+    else:
+        packed["notes"] = raw_notes or None
+    return packed
+
+
+def _unpack_account(row: AccountRecord) -> AccountRecord:
+    raw_notes = row.get("notes")
+    if not isinstance(raw_notes, str) or _GV_ACCT_META_PREFIX not in raw_notes:
+        return row
+    clean_notes, rest = raw_notes.split(_GV_ACCT_META_PREFIX, 1)
+    json_part = rest.split(_GV_ACCT_META_SUFFIX, 1)[0]
+    out: dict[str, Any] = dict(row)
+    out["notes"] = clean_notes or None
+    try:
+        meta = json.loads(json_part)
+        if (
+            isinstance(meta, dict)
+            and not out.get("earmarked_loan_id")
+            and meta.get("earmarked_loan_id")
+        ):
+            out["earmarked_loan_id"] = str(meta["earmarked_loan_id"])
+    except (ValueError, TypeError):
+        pass
+    return out  # type: ignore[return-value]
+
+
 _GV_LOAN_META_PREFIX = "\n<!--gv_loan_meta:"
 _GV_LOAN_META_SUFFIX = "-->"
 
@@ -773,7 +815,7 @@ class SupabaseStore:
             params.append(("space_id", f"eq.{space_id}"))
         try:
             rows: list[AccountRecord] = await self._request("GET", f"accounts?{urlencode(params)}")
-            return rows
+            return [_unpack_account(r) for r in rows]
         except RuntimeError as exc:
             if "404" in str(exc) or "accounts" in str(exc):
                 return []
@@ -788,7 +830,7 @@ class SupabaseStore:
                 extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
                 json_body=payload,
             )
-            return rows[0] if rows else account
+            return _unpack_account(rows[0]) if rows else account
         except RuntimeError as exc:
             err_str = str(exc)
             if "annual_rate" in err_str and payload.get("annual_rate") is not None:
@@ -797,11 +839,28 @@ class SupabaseStore:
                     "Database column accounts.annual_rate is missing. "
                     "Run the latest GoldVault SQL migration.",
                 ) from exc
-            if any(col in err_str for col in ("annual_rate", "excluded", "notes")):
+            if (
+                "earmarked_loan_id" in err_str
+                and "notes" not in err_str
+                and "excluded" not in err_str
+            ):
+                packed_payload = _pack_legacy_account(payload)
+                if "annual_rate" in err_str and packed_payload.get("annual_rate") is None:
+                    packed_payload.pop("annual_rate", None)
+                rows = await self._request(
+                    "POST",
+                    "accounts?on_conflict=user_id,id",
+                    extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+                    json_body=packed_payload,
+                )
+                return _unpack_account(rows[0]) if rows else account
+            if any(
+                col in err_str for col in ("annual_rate", "excluded", "notes", "earmarked_loan_id")
+            ):
                 legacy_payload = {
                     k: v
                     for k, v in payload.items()
-                    if k not in {"excluded", "notes"}
+                    if k not in {"excluded", "notes", "earmarked_loan_id"}
                     and not (k == "annual_rate" and payload.get("annual_rate") is None)
                 }
                 rows = await self._request(
@@ -810,7 +869,7 @@ class SupabaseStore:
                     extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
                     json_body=legacy_payload,
                 )
-                return rows[0] if rows else account
+                return _unpack_account(rows[0]) if rows else account
             raise
 
     async def delete_account_record(self, user_id: str, account_id: str) -> bool:

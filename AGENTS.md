@@ -82,7 +82,7 @@ goldvault-api/
    - Depend on the narrowest ISP protocol from `app/types.py` (`FxStore`, `WebhookStore`, `AccountStore`, etc.) when writing helpers/services.
    - Use `parse_json_body`, `parse_query_model`, `auth_guard`, and `today_iso` from `app/api/dependencies.py`.
 3. **Accounting & Security Invariants** (canonical list: `.agents/rules/financial-business-rules.md`):
-   - **`real_available` (`Disponible real`)**: Liquid non-savings/non-excluded COP balance minus all open pending expenses (in-cycle + upcoming), scheduled cycle loan installments, and positive credit card debt.
+   - **`real_available` (`Disponible real`)**: Liquid non-savings/non-excluded COP balance minus in-cycle open pending expenses, loan installments not covered by an `earmarked_loan_id` pocket, and positive credit card debt.
    - **Mandatory expense origin**: Every `expense` movement and `recurring` template MUST specify `account` (bank/savings/pocket/wallet/cash) or `credit_card`. Non-expense movements without origin remain `account: null`.
    - **Atomic writes & signed adjustments**: Persist the movement record FIRST, then mutate balances, with compensating rollbacks on failure. `PATCH /accounts/{id}` balance changes record an auditable `adjustment` movement by default (`record_adjustment: true`) preserving exact signed centavos (`_gv_adj_delta` → `signed_amount`, stripped in `/movements` and `/bootstrap`).
    - **Non-inflation rules**: `transfer`, `adjustment`, `card_payment`, and `loan_payment` are NEVER counted as `income` or `expense`.

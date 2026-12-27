@@ -1,6 +1,6 @@
 [project]
 name = "goldvault-api"
-version = "2.3.0"
+version = "2.3.1"
 description = "Authenticated REST API v1 and Streamable HTTP MCP Server for GoldVault (FastAPI + Pydantic v2 on Vercel)"
 requires-python = ">=3.12"
 dependencies = [
