@@ -17,10 +17,11 @@ This repository is the Python 3.12+ FastAPI REST API v1 and Streamable HTTP MCP 
    - Keep business orchestration in `app/services/` and depend on the narrowest ISP `Protocol` from `app/types.py`.
    - Register any new Pydantic request/query model in `app/main.py` (`_OPENAPI_SCHEMA_MODELS`, `_REQUEST_BODY_MODELS`, `_QUERY_MODELS`) so `/openapi.json` has zero dangling `$ref`s.
 4. **Accounting & security invariants**:
-   - Every `expense` MUST specify an origin (`account` or `credit_card`).
+   - Follow all 12 canonical rules in [.agents/rules/financial-business-rules.md](./.agents/rules/financial-business-rules.md) (`real_available` formula, mandatory expense origin, excluded accounts, goal tracking modes, signed `_gv_adj_delta` centavo adjustments).
    - Persist movements FIRST, then mutate balances, with compensating rollback on failure.
    - `transfer`, `adjustment`, `card_payment`, and `loan_payment` never inflate `income` or `expense`.
    - Every store query MUST scope by verified `auth.user_id`.
+   - All outbound URLs (webhooks, Web Push endpoints) MUST pass `validate_public_https_url` (SSRF protection).
    - Never print secrets (`SUPABASE_SERVICE_ROLE_KEY`, tokens, `gv_live_...` keys).
 5. **Mandatory verification before finishing any code change**:
    ```bash
@@ -38,6 +39,7 @@ This repository is the Python 3.12+ FastAPI REST API v1 and Streamable HTTP MCP 
 ## Modular Rules & Runbooks
 
 - Rules:
+  - [.agents/rules/financial-business-rules.md](./.agents/rules/financial-business-rules.md)
   - [.agents/rules/architecture-and-solid.md](./.agents/rules/architecture-and-solid.md)
   - [.agents/rules/ledger-and-api-contract.md](./.agents/rules/ledger-and-api-contract.md)
   - [.agents/rules/git-signing-and-deploy.md](./.agents/rules/git-signing-and-deploy.md)

@@ -16,6 +16,7 @@ from app.domain.enums import (
     MovementStatus,
     WebhookEvent,
 )
+from app.security.guardrails import validate_public_https_url
 from app.types import (
     AccountRecord,
     CreditCardRecord,
@@ -409,9 +410,10 @@ async def dispatch_webhooks(
     if not matching:
         return
     body = {"event": event, "timestamp": datetime.now(UTC).isoformat(), "data": payload}
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
         for hook in matching:
             try:
-                await client.post(hook["url"], json=body)
+                safe_url = validate_public_https_url(hook["url"])
+                await client.post(safe_url, json=body)
             except Exception:
                 continue

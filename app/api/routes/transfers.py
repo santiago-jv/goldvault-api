@@ -3,7 +3,14 @@ from __future__ import annotations
 from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import Response
 
-from app.api.dependencies import auth_guard, get_rate, parse_json_body, store_unavailable, today_iso
+from app.api.dependencies import (
+    auth_guard,
+    get_rate,
+    parse_json_body,
+    parse_query_model,
+    store_unavailable,
+    today_iso,
+)
 from app.api.finance_helpers import format_account, normalize_text
 from app.domain.enums import (
     DEFAULT_USD_COP_RATE,
@@ -24,7 +31,7 @@ from app.services.ledger_service import (
     sanitize_movement_for_client,
 )
 from app.types import AccountRecord, MovementRecord
-from app.validation.schemas import CreateTransferInput, is_safe_id
+from app.validation.schemas import CreateTransferInput, ListTransfersQuery
 
 
 def create_transfers_router() -> APIRouter:
@@ -36,22 +43,17 @@ def create_transfers_router() -> APIRouter:
         auth, store, err = await auth_guard(request, background_tasks)
         if err or not auth or not store:
             return err or store_unavailable(rate)
-        raw_space = request.query_params.get("space_id")
-        if raw_space and not is_safe_id(raw_space):
-            return json_response({"ok": False, "error": "Invalid space_id parameter."}, 400, rate)
-        from_date = request.query_params.get("from")
-        to_date = request.query_params.get("to")
-        raw_limit = request.query_params.get("limit")
-        limit = int(raw_limit) if raw_limit and raw_limit.isdigit() else 100
-        limit = max(1, min(limit, 500))
+        query, q_err = parse_query_model(request, ListTransfersQuery, rate)
+        if q_err or query is None:
+            return q_err or store_unavailable(rate)
 
         rows = await store.list_movements(
             auth.user_id,
-            space_id=raw_space,
-            from_date=from_date,
-            to_date=to_date,
+            space_id=query.space_id,
+            from_date=query.from_date,
+            to_date=query.to_date,
             movement_type=MovementType.TRANSFER,
-            limit=limit,
+            limit=query.limit,
         )
         transfers = []
         for m in rows:

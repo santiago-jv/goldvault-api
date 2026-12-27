@@ -6,11 +6,11 @@ from datetime import date
 
 from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import Response
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from app.api.dependencies import auth_guard, get_rate, parse_json_body, store_unavailable
 from app.domain.enums import ApiScope
-from app.security.guardrails import json_response
+from app.security.guardrails import json_response, validate_public_https_url
 from app.services.analytics_service import capture_event
 from app.services.push_service import (
     dispatch_push_to_user,
@@ -36,6 +36,11 @@ class UpsertPushSubscriptionInput(StrictModel):
     auth: str | None = Field(default=None, max_length=500)
     platform: str | None = Field(default=None, max_length=40)
     user_agent: str | None = Field(default=None, max_length=300)
+
+    @field_validator("endpoint")
+    @classmethod
+    def check_endpoint_url(cls, value: str) -> str:
+        return validate_public_https_url(value)
 
 
 class DeletePushSubscriptionInput(StrictModel):
@@ -184,9 +189,7 @@ def create_growth_router() -> APIRouter:
         auth_header = (request.headers.get("authorization") or "").strip()
         cron_header = (request.headers.get("x-cron-secret") or "").strip()
         provided = (
-            auth_header[7:].strip()
-            if auth_header.lower().startswith("bearer ")
-            else cron_header
+            auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else cron_header
         )
         if not provided or not hmac.compare_digest(provided, expected):
             return json_response({"ok": False, "error": "Unauthorized."}, 401, rate)

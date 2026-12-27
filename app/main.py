@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
 from app.api.router import create_api_router
-from app.api.routes.growth import CreateFeedbackInput
+from app.api.routes.growth import CreateFeedbackInput, UpsertPushSubscriptionInput
 from app.data.supabase_store import StorePersistenceError, SupabaseStore
 from app.domain.enums import APP_VERSION
 from app.mcp.server import MCP_TOOL_NAMES, handle_mcp_request
@@ -39,6 +39,7 @@ from app.validation.schemas import (
     CreateTransferInput,
     CreateWebhookInput,
     ListMovementsQuery,
+    ListTransfersQuery,
     PatchBudgetInput,
     PatchGoalInput,
     PatchSpaceInput,
@@ -66,6 +67,7 @@ _OPENAPI_SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     UpdateMovementInput,
     UpsertMovementInput,
     ListMovementsQuery,
+    ListTransfersQuery,
     SummaryQuery,
     UpsertSpaceInput,
     PatchSpaceInput,
@@ -92,6 +94,7 @@ _OPENAPI_SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     PatchGoalInput,
     CreateWebhookInput,
     CreateFeedbackInput,
+    UpsertPushSubscriptionInput,
 )
 
 _REQUEST_BODY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
@@ -124,11 +127,13 @@ _REQUEST_BODY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
     ("/api/v1/goals/{goal_id}", "put"): UpsertGoalInput,
     ("/api/v1/goals/{goal_id}", "patch"): PatchGoalInput,
     ("/api/v1/feedback", "post"): CreateFeedbackInput,
+    ("/api/v1/push/subscriptions", "post"): UpsertPushSubscriptionInput,
 }
 
 _QUERY_MODELS: dict[tuple[str, str], type[BaseModel]] = {
     ("/api/v1/summary", "get"): SummaryQuery,
     ("/api/v1/movements", "get"): ListMovementsQuery,
+    ("/api/v1/transfers", "get"): ListTransfersQuery,
 }
 
 _EXTRA_QUERY_PARAMS: dict[tuple[str, str], list[dict[str, object]]] = {

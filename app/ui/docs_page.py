@@ -124,7 +124,7 @@ X-API-Key: gv_live_YOUR_API_KEY</pre>
     }}
   }}
 }}</pre>
-      <h3>Available MCP Tools (35)</h3>
+      <h3>Available MCP Tools (37)</h3>
       <table>
         <thead><tr><th>Tool</th><th>Purpose</th></tr></thead>
         <tbody>
@@ -155,20 +155,22 @@ X-API-Key: gv_live_YOUR_API_KEY</pre>
         <div class="endpoint"><span class="method">PUT</span><code>/profile</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Update display name &amp; avatar</p></div>
         <div class="endpoint"><span class="method">GET/POST/DEL</span><code>/api-keys</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">JWT-only key management: <code>/api-keys/:id/rotate</code>, <code>/api-keys/:id/revoke</code>, <code>DELETE /api-keys/:id</code></p></div>
         <div class="endpoint"><span class="method">GET/PUT/PATCH/DEL</span><code>/spaces</code> · <code>/spaces/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Spaces, categories, accounts, cards, <code>cycle_start_day</code> &amp; deletion (<code>?force=true</code>)</p></div>
-        <div class="endpoint"><span class="method">GET/POST/PATCH/DEL</span><code>/accounts</code> · <code>/accounts/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;"><code>bank</code>, <code>savings</code>, <code>pocket</code> (+ <code>annual_rate</code>), <code>wallet</code>, <code>cash</code></p></div>
+        <div class="endpoint"><span class="method">GET/POST/PATCH/DEL</span><code>/accounts</code> · <code>/accounts/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;"><code>bank</code>, <code>savings</code>, <code>pocket</code> (+ <code>annual_rate</code>), <code>excluded</code>, <code>notes</code> &amp; auto-adjustment trail</p></div>
         <div class="endpoint"><span class="method">POST</span><code>/accounts/:id/adjustments</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Atomic balance reconciliation (<code>adjustment</code>)</p></div>
         <div class="endpoint"><span class="method">GET/POST/PATCH/DEL</span><code>/credit-cards</code> · <code>/credit-cards/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Limits, APR, cut/due days, debt &amp; payments</p></div>
         <div class="endpoint"><span class="method">POST</span><code>/credit-cards/:id/payments</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Atomic card payment (reduces debt, not expense; exact delete reversal)</p></div>
         <div class="endpoint"><span class="method">GET/POST/PATCH/DEL</span><code>/loans</code> · <code>/loans/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;"><code>GET /loans/:id/schedule</code> (supports <code>equal_months</code> &amp; <code>calendar_days</code> + <code>disbursement_date</code>) &amp; <code>POST /loans/:id/payments</code></p></div>
-        <div class="endpoint"><span class="method">POST</span><code>/transfers</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Atomic own-account transfer with idempotency</p></div>
+        <div class="endpoint"><span class="method">GET/POST</span><code>/transfers</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">List or execute atomic own-account transfers with idempotency</p></div>
         <div class="endpoint"><span class="method">GET/POST/PUT</span><code>/budgets</code><p style="margin:0.35rem 0 0;font-size:0.82rem;"><code>PATCH /budgets/:budget_id</code> &amp; <code>DELETE /budgets/:budget_id</code></p></div>
-        <div class="endpoint"><span class="method">GET</span><code>/summary?cycle=2026-12</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Supports <code>ym</code>, <code>cycle</code>, <code>from</code>/<code>to</code>; carryover, debt, <code>savings_balance</code> &amp; <code>pockets_balance</code></p></div>
+        <div class="endpoint"><span class="method">GET</span><code>/summary?cycle=2026-12</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Supports <code>ym</code>, <code>cycle</code>, <code>from</code>/<code>to</code>; <code>real_available</code>, carryover, debt, <code>excluded_balance</code>, <code>savings_balance</code> &amp; <code>pockets_balance</code></p></div>
         <div class="endpoint"><span class="method">GET/POST</span><code>/movements</code> · <code>/movements/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;"><code>GET/PUT/PATCH/DELETE /movements/:id</code>, <code>?dry_run=true</code>, <code>from</code>/<code>to</code>, <code>updated_since</code>, <code>card_payment</code></p></div>
         <div class="endpoint"><span class="method">POST</span><code>/movements/batch</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Pre-validated atomic batch import (max 100)</p></div>
         <div class="endpoint"><span class="method">GET/POST/DEL</span><code>/recurring</code> · <code>/recurring/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;"><code>POST /recurring/:id/skip</code> &amp; <code>POST /recurring/:id/pay</code></p></div>
         <div class="endpoint"><span class="method">GET/POST</span><code>/fx</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Historical/live TRM &amp; manual rate pinning</p></div>
         <div class="endpoint"><span class="method">GET/POST/DEL</span><code>/webhooks</code> · <code>/webhooks/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Event notifications (<code>movement.*</code>)</p></div>
-        <div class="endpoint"><span class="method">GET/POST/PUT/DEL</span><code>/goals</code> · <code>/goals/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Savings goals and progress tracking</p></div>
+        <div class="endpoint"><span class="method">GET/POST/PUT/PATCH/DEL</span><code>/goals</code> · <code>/goals/:id</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">Savings goals: manual <code>saved</code> override, linked account sync, or movement tracking</p></div>
+        <div class="endpoint"><span class="method">POST</span><code>/feedback</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">In-app user feedback &amp; bug reports</p></div>
+        <div class="endpoint"><span class="method">GET/POST/DEL</span><code>/push/*</code><p style="margin:0.35rem 0 0;font-size:0.82rem;">VAPID Web Push config, subscriptions &amp; test dispatch</p></div>
       </div>
 
       <h3>cURL Example — Expense with Credit Card Origin (increases card debt)</h3>

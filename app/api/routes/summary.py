@@ -319,9 +319,7 @@ def create_summary_router() -> APIRouter:
         paid_committed = expense + saving + debt_payments
         committed = round(paid_committed + scheduled_loan_payments_total, 2)
         free_cash = round(income - committed, 2)
-        projected_committed = round(
-            committed + pending_expense_total + pending_saving_total, 2
-        )
+        projected_committed = round(committed + pending_expense_total + pending_saving_total, 2)
         projected_free_cash = round((income + pending_income_total) - projected_committed, 2)
         pending_count = pending_income_count + pending_expense_count
         pending_total = pending_expense_total

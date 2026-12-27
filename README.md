@@ -1,4 +1,4 @@
-# GoldVault API & MCP (`v2.2.0`)
+# GoldVault API & MCP (`v2.3.0`)
 
 Multi-tenant personal finance ledger backend built with **Python + FastAPI + Pydantic v2 + httpx** targeting **Vercel Fluid Compute** and backed by **Supabase (PostgreSQL)**.
 
@@ -11,16 +11,22 @@ Multi-tenant personal finance ledger backend built with **Python + FastAPI + Pyd
 
 ## Key Capabilities
 
-- **Strict multi-tenant isolation:** Per-user API keys stored as SHA-256 hashes (constant-time verification) and Supabase JWT verification; every query is scoped by verified `user_id`.
-- **Atomic ledger writes with compensating rollback:** Transfers (`POST /api/v1/transfers`), credit card payments (`POST /api/v1/credit-cards/{id}/payments`), loan payments (`POST /api/v1/loans/{id}/payments`), balance adjustments (`POST /api/v1/accounts/{id}/adjustments`), and batch imports (`POST /api/v1/movements/batch`) persist safely and leave zero partial balance changes on failure.
-- **Zero-downtime PostgreSQL CHECK codec:** Supports full ledger movement types (`expense`, `income`, `saving`, `adjustment`, `transfer`, `card_payment`, `loan_payment`) and statuses (`paid`, `pending`, `planned`, `cancelled`) even before the latest SQL migration is run.
-- **Mandatory expense origin:** Every `expense` must specify an `account` (`bank`, `savings`, `pocket`, `wallet`, `cash`) or `credit_card`.
-- **Savings pockets (`pocket`):** Supports `annual_rate` (% E.A.) with automatic `estimated_monthly_yield`, rolled into both `pockets_balance` and `savings_balance` in `GET /api/v1/summary`.
-- **34 MCP tools** covering spaces, summaries, movements, accounts/pockets, credit cards, loans, transfers, budgets, recurring bills, goals, and FX rates.
+- **Strict multi-tenant isolation & SSRF defense:** Per-user API keys stored as SHA-256 hashes (constant-time verification), Supabase JWT verification, strict `user_id` scoping on every query, and public-HTTPS SSRF validation on webhooks and Web Push endpoints.
+- **Canonical financial ledger (`real_available`):** Exposes `real_available` (`Disponible real`), custom cycles (`cycle_start_day` 1–28), carryover balances, `excluded` accounts (`excluded_balance`) with custody `notes`, savings pockets (`annual_rate` % E.A.), dual loan interest basis (`equal_months` / `calendar_days`), and 3 goal tracking modes (`account`, `manual`, `movements`).
+- **Atomic ledger writes with exact signed reversal:** Transfers (`GET/POST /api/v1/transfers`), credit card payments, loan payments, balance adjustments (with exact centavo `signed_amount` reversal), automatic adjustment trail on `PATCH /api/v1/accounts/{id}`, and batch imports persist safely with compensating rollbacks.
+- **Growth, retention & Web Push:** PostHog analytics, Resend daily retention emails (`POST /api/v1/internal/retention/run`), standard VAPID Web Push (`/api/v1/push/*`), and in-app feedback (`POST /api/v1/feedback`).
+- **Zero-downtime PostgreSQL CHECK codec:** Supports all ledger movement types and statuses gracefully even before migrations run.
+- **37 MCP tools** covering spaces, summaries, movements, accounts/pockets, credit cards, loans, transfers, budgets, recurring bills, goals, and FX rates.
 
-## Database Migration
+## Database Migrations
 
-Run [`migrations/20261219_full_ledger_and_pockets.sql`](migrations/20261219_full_ledger_and_pockets.sql) in the Supabase SQL Editor (idempotent).
+Run these idempotent SQL migrations in the Supabase SQL Editor (in order):
+
+1. [`migrations/20261219_full_ledger_and_pockets.sql`](migrations/20261219_full_ledger_and_pockets.sql)
+2. [`migrations/20261220_loan_calendar_days.sql`](migrations/20261220_loan_calendar_days.sql)
+3. [`migrations/20261220_growth_retention_feedback.sql`](migrations/20261220_growth_retention_feedback.sql)
+4. [`migrations/20261220_push_subscriptions.sql`](migrations/20261220_push_subscriptions.sql)
+5. [`migrations/20261222_accounts_goals_enhancements.sql`](migrations/20261222_accounts_goals_enhancements.sql)
 
 ## Local Development & Verification
 

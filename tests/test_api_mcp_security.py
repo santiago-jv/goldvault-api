@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from app.data.supabase_store import SupabaseStore, month_date_bounds
+from app.domain.enums import APP_VERSION
 from app.main import create_app
 from app.security.guardrails import reset_rate_limiter_for_tests, sha256_hex
 from app.types import (
@@ -503,7 +504,7 @@ class InMemoryGoldVaultStore:
         self.feedback_items.append(row)
         return row
 
-    async def list_retention_candidates(self) -> list[dict[str, Any]]:
+    async def list_retention_candidates(self) -> list[ProfileRecord]:
         return list(self.profiles)
 
     async def was_retention_email_sent(
@@ -512,9 +513,7 @@ class InMemoryGoldVaultStore:
         log: set[tuple[str, str, str]] = getattr(self, "_retention_log", set())
         return (user_id, email_kind, period_key) in log
 
-    async def log_retention_email(
-        self, user_id: str, email_kind: str, period_key: str
-    ) -> None:
+    async def log_retention_email(self, user_id: str, email_kind: str, period_key: str) -> None:
         if not hasattr(self, "_retention_log"):
             self._retention_log: set[tuple[str, str, str]] = set()
         self._retention_log.add((user_id, email_kind, period_key))
@@ -529,7 +528,9 @@ class InMemoryGoldVaultStore:
         self._push_subs = [
             s
             for s in self._push_subs
-            if not (s.get("user_id") == sub.get("user_id") and s.get("endpoint") == sub.get("endpoint"))
+            if not (
+                s.get("user_id") == sub.get("user_id") and s.get("endpoint") == sub.get("endpoint")
+            )
         ]
         row = {"id": f"ps_{len(self._push_subs) + 1}", **sub}
         self._push_subs.append(row)
@@ -1581,9 +1582,9 @@ async def test_all_15_audit_defects_fixed(monkeypatch: pytest.MonkeyPatch) -> No
         assert fx_2025["is_live_fallback"] is False
         assert fx_2025["rate"] != fx_2026["rate"]
 
-        # #16: /openapi.json reflects v2.2.0 and declares parameters & requestBody schemas
+        # #16: /openapi.json reflects APP_VERSION and declares parameters & requestBody schemas
         spec = (await client.get("/openapi.json")).json()
-        assert spec["info"]["version"] == "2.2.0"
+        assert spec["info"]["version"] == APP_VERSION
         assert "CreateMovementInput" in spec["components"]["schemas"]
         assert "SummaryQuery" in spec["components"]["schemas"]
         summary_params = {
@@ -1953,3 +1954,92 @@ async def test_supabase_paging_keeps_filters_and_respects_list_limit(
     calls.clear()
     assert len(await store.list_movements("user_a", space_id="space_a", limit=510)) == 510
     assert calls == [(0, 500), (500, 10)]
+
+
+@pytest.mark.asyncio
+async def test_audit_ssrf_transfers_query_bootstrap_sanitization_and_docs() -> None:
+    store = create_seeded_store()
+    auth = {"Authorization": f"Bearer {KEY_USER_A}"}
+    async with make_client(store) as client:
+        unsafe_urls = [
+            "http://example.com/hook",
+            "https://localhost/hook",
+            "https://127.0.0.1/hook",
+            "https://169.254.169.254/latest/meta-data",
+            "https://192.168.1.10/hook",
+        ]
+        for url in unsafe_urls:
+            wh_res = await client.post(
+                "/api/v1/webhooks",
+                headers=auth,
+                json={"url": url, "events": ["movement.created"]},
+            )
+            assert wh_res.status_code == 400, f"Expected 400 for webhook {url}, got {wh_res.text}"
+
+            push_res = await client.post(
+                "/api/v1/push/subscriptions",
+                headers=auth,
+                json={
+                    "kind": "web_push",
+                    "endpoint": url,
+                    "p256dh": "test-p256dh-key",
+                    "auth": "test-auth-secret",
+                },
+            )
+            assert push_res.status_code == 400, f"Expected 400 for push {url}, got {push_res.text}"
+
+        valid_wh = await client.post(
+            "/api/v1/webhooks",
+            headers=auth,
+            json={"url": "https://hooks.example.com/goldvault", "events": ["movement.created"]},
+        )
+        assert valid_wh.status_code == 201
+
+        valid_push = await client.post(
+            "/api/v1/push/subscriptions",
+            headers=auth,
+            json={
+                "kind": "web_push",
+                "endpoint": "https://fcm.googleapis.com/fcm/send/sub123",
+                "p256dh": "test-p256dh-key",
+                "auth": "test-auth-secret",
+            },
+        )
+        assert valid_push.status_code == 201
+
+        # Strict query validation on GET /api/v1/transfers
+        bad_param = await client.get("/api/v1/transfers?unknown_param=1", headers=auth)
+        assert bad_param.status_code == 400
+        bad_date = await client.get("/api/v1/transfers?from=bad-date", headers=auth)
+        assert bad_date.status_code == 400
+
+        # Bootstrap strips internal _gv_adj_delta bookkeeping key and exposes signed_amount
+        await store.create_movement(
+            {
+                "id": "mv_adj_bootstrap_test",
+                "user_id": "user_a",
+                "space_id": "space_main",
+                "date": "2026-12-20",
+                "type": MovementType.ADJUSTMENT,
+                "desc": "Ajuste centavos",
+                "amount": 1251,
+                "account": "Efectivo",
+                "payment_method": "account",
+                "status": MovementStatus.PAID,
+                "orig_amount": 1250.5,
+                "installments": {"_gv_adj_delta": -1250.5},
+            }
+        )
+        boot = await client.get("/api/v1/bootstrap", headers=auth)
+        assert boot.status_code == 200
+        adj_rows = [m for m in boot.json()["movements"] if m["id"] == "mv_adj_bootstrap_test"]
+        assert len(adj_rows) == 1
+        assert adj_rows[0]["signed_amount"] == -1250.5
+        assert adj_rows[0]["amount"] == 1250.5
+        assert adj_rows[0].get("installments") is None
+
+        # Docs page reflects APP_VERSION and all 37 MCP tools
+        docs = await client.get("/docs")
+        assert docs.status_code == 200
+        assert "Available MCP Tools (37)" in docs.text
+        assert f"FastAPI v{APP_VERSION}" in docs.text

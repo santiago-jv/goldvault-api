@@ -21,6 +21,7 @@ from app.domain.enums import ApiScope
 from app.security.guardrails import generate_raw_api_key, json_response, sha256_hex
 from app.services.analytics_service import capture_event
 from app.services.fx_service import resolve_usd_cop_rate
+from app.services.ledger_service import sanitize_movement_for_client
 from app.types import ProfileRecord
 from app.validation.schemas import CreateApiKeyInput, UpsertProfileInput, is_safe_id
 
@@ -73,7 +74,7 @@ def create_bootstrap_profile_router() -> APIRouter:
                 "ok": True,
                 "spaces": spaces,
                 "goals": goals,
-                "movements": movements,
+                "movements": [sanitize_movement_for_client(m) for m in movements],
                 "profile": profile,
                 "accounts": merged_accounts,
                 "credit_cards": merged_cards,

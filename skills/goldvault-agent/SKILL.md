@@ -95,9 +95,11 @@ MCP Streamable HTTP client config:
 5. **Internal Transfers are Neither Income Nor Expense:**
    - Moving money between own accounts or into a savings pocket → `create_transfer` / `POST /transfers`. Debits origin and credits destination atomically.
 6. **Balance Reconciliation Uses Adjustments:**
-   - When real bank balance differs from ledger balance, use `adjust_account` / `POST /accounts/:id/adjustments` (`type: "adjustment"` with a clear `reason`), never a fake expense.
-7. **Savings Pockets (`type: "pocket"`):**
+   - When real bank balance differs from ledger balance, use `adjust_account` / `POST /api/v1/accounts/:id/adjustments` (`type: "adjustment"` with a clear `reason`), never a fake expense. Direct balance edits via `PATCH /api/v1/accounts/:id` also create an auditable `adjustment` movement by default (`record_adjustment: true`) with exact signed centavo reversal (`signed_amount`).
+7. **Savings Pockets (`type: "pocket"`), Excluded Accounts & `Disponible real`:**
    - Pockets/vaults ("Bolsillos") support `annual_rate` (% E.A., e.g. `11.5`). The API automatically returns `estimated_monthly_yield` and rolls pockets into both `pockets_balance` and `savings_balance` in `/summary`.
+   - Accounts holding third-party or non-spendable funds can set `excluded: true` and `notes` (up to 500 chars); they are excluded from `total_liquid_balance`, `savings_balance`, `pockets_balance`, and `real_available` (reported separately in `excluded_balance`).
+   - `/summary` returns `real_available` (`Disponible real`): liquid non-savings, non-excluded COP balance minus all open pending expenses (in-cycle + upcoming), scheduled loan installments in the cycle, and active credit card debt.
 8. **Custom Billing Cycles:**
    - Respect the space's `cycle_start_day` (e.g. `10` = 10th to 9th). Prefer `cycle=YYYY-MM` or explicit `from`/`to` dates on `/summary` and `/movements`.
 9. **Multi-Currency (COP/USD):**
@@ -112,8 +114,8 @@ MCP Streamable HTTP client config:
 | User Need | MCP Tool | REST Endpoint | Required / Key Fields |
 |---|---|---|---|
 | Read spaces, categories, cycle day | `get_spaces` | `GET /api/v1/spaces` | — |
-| Set billing `cycle_start_day` or space settings | `update_space` | `PATCH /api/v1/spaces/{space_id}` | `space_id`, at least 1 field |
-| Check cycle/month summary & liquidity | `get_monthly_summary` | `GET /api/v1/summary` | `cycle`, `ym`, or `from`/`to` |
+| Set billing `cycle_start_day` or delete space | `update_space` / `delete_space` | `PATCH` / `DELETE /api/v1/spaces/{space_id}` | `space_id` (`?force=true` on delete) |
+| Check cycle summary & `real_available` | `get_monthly_summary` | `GET /api/v1/summary` | `cycle`, `ym`, or `from`/`to` |
 | Incremental sync of changes/deletions | `list_movements` | `GET /api/v1/movements` | `updated_since` (ISO) |
 | Record an expense from a bank/pocket | `create_movement` | `POST /api/v1/movements` | `type="expense"`, `amount`, **`account`**, `category`, `idempotency_key` |
 | Record a credit card purchase (or installments) | `create_movement` | `POST /api/v1/movements` | `type="expense"`, `amount`, **`credit_card`**, optional `installments: {count, first_due_ym}` |
@@ -122,10 +124,11 @@ MCP Streamable HTTP client config:
 | Edit movement / mark paid | `update_movement` | `PATCH /api/v1/movements/{id}` | `id`, fields (`status`, `due_date`, etc.) |
 | Soft-delete movement | `delete_movement` | `DELETE /api/v1/movements/{id}` | `id` |
 | List accounts & pockets (+ yields) | `get_accounts` | `GET /api/v1/accounts` | optional `space_id` |
-| Create account or savings pocket | `create_account` | `POST /api/v1/accounts` | `name`, `type` (`bank`/`savings`/`pocket`/`wallet`/`cash`), `currency`, `balance`, optional `annual_rate` |
-| Update balance, type, name, or pocket yield | `update_account_balance` | `PATCH /api/v1/accounts/{id}` | `id`, any subset of fields |
+| Create account or savings pocket | `create_account` | `POST /api/v1/accounts` | `name`, `type` (`bank`/`savings`/`pocket`/`wallet`/`cash`), `currency`, `balance`, optional `annual_rate`, `excluded`, `notes` |
+| Update balance, type, name, exclusion, or pocket yield | `update_account_balance` | `PATCH /api/v1/accounts/{id}` | `id`, any subset of fields (records `adjustment` by default) |
 | Delete account or pocket | `delete_account` | `DELETE /api/v1/accounts/{id}` | `id` |
 | Reconcile real balance difference | `adjust_account` | `POST /api/v1/accounts/{id}/adjustments` | `id`, `amount`, `reason` |
+| List transfers between own accounts | `list_transfers` | `GET /api/v1/transfers` | optional `space_id`, `from`, `to`, `limit` |
 | Transfer between own accounts/pockets | `create_transfer` | `POST /api/v1/transfers` | `from_account`, `to_account`, `amount`, `idempotency_key` |
 | List credit cards & debt | `list_credit_cards` | `GET /api/v1/credit-cards` | optional `space_id` |
 | Create credit card | `create_credit_card` | `POST /api/v1/credit-cards` | `name`, optional `limit`, `cut_day`, `due_day`, `annual_rate` |
@@ -135,7 +138,7 @@ MCP Streamable HTTP client config:
 | Pay loan installment or extra principal | `pay_loan` | `POST /api/v1/loans/{id}/payments` | `id`, `amount`, `account`, optional `extra` |
 | Read / set category budgets | `get_budgets` / `upsert_budget` | `/api/v1/budgets` | `category`, `amount` (`0` deletes), `period` |
 | Manage recurring fixed expenses | `list_recurring` / `create_recurring` / `skip_recurring` / `pay_recurring` / `delete_recurring` | `/api/v1/recurring` | `desc`, `amount`, `category`, origin (`account`/`credit_card`), `day` or `due_date` |
-| Manage savings goals | `list_goals` / `create_goal` / `delete_goal` | `/api/v1/goals` | `name`, `target` |
+| Manage savings goals (linked account, manual, movements) | `list_goals` / `create_goal` / `update_goal` / `delete_goal` | `/api/v1/goals` (`PATCH /api/v1/goals/{id}`) | `name`, `target`, optional `saved`, `linked_account_id` |
 | Get or pin FX rate (TRM) | `get_fx_rate` / `set_fx_rate` | `/api/v1/fx` | `base`, `quote`, `date` (+ `rate` on POST) |
 
 ---

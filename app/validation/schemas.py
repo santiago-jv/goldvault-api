@@ -4,7 +4,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.domain.enums import (
     AccountType,
@@ -17,6 +17,7 @@ from app.domain.enums import (
     PaymentMethod,
     WebhookEvent,
 )
+from app.security.guardrails import validate_public_https_url
 
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
 ISO_DATE_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
@@ -500,6 +501,20 @@ class CreateFxRateInput(StrictModel):
     source: str = Field(default="manual", min_length=1, max_length=60)
 
 
+class ListTransfersQuery(StrictModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    space_id: str | None = Field(default=None, pattern=SAFE_ID_RE.pattern)
+    from_date: str | None = Field(default=None, alias="from", pattern=ISO_DATE_RE.pattern)
+    to_date: str | None = Field(default=None, alias="to", pattern=ISO_DATE_RE.pattern)
+    limit: int = Field(default=100, ge=1, le=500)
+
+
 class CreateWebhookInput(StrictModel):
     url: str = Field(min_length=8, max_length=500, pattern=r"^https://.+")
     events: list[WebhookEvent] = Field(min_length=1, max_length=10)
+
+    @field_validator("url")
+    @classmethod
+    def check_public_https_url(cls, value: str) -> str:
+        return validate_public_https_url(value)

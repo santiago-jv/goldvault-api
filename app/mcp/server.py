@@ -734,7 +734,11 @@ async def _dispatch_tool(
         method, path = "DELETE", f"/api/v1/loans/{quote(loan_id, safe='')}"
     elif tool_name == "list_transfers":
         qs = urlencode(
-            {k: str(v) for k, v in args.items() if k in {"space_id", "from", "to", "limit"} and v is not None}
+            {
+                k: str(v)
+                for k, v in args.items()
+                if k in {"space_id", "from", "to", "limit"} and v is not None
+            }
         )
         method, path = "GET", f"/api/v1/transfers{f'?{qs}' if qs else ''}"
     elif tool_name == "create_transfer":

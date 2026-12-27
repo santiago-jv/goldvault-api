@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from app.api.finance_helpers import enrich_loan
 from app.services.push_service import dispatch_push_to_user
 
 logger = logging.getLogger("goldvault-api.retention")
@@ -24,7 +25,9 @@ def format_cop(amount: float | int) -> str:
     return f"{sign}${formatted}"
 
 
-def _wrap_apple_email(title: str, preheader: str, body_html: str, cta_label: str, cta_url: str) -> str:
+def _wrap_apple_email(
+    title: str, preheader: str, body_html: str, cta_label: str, cta_url: str
+) -> str:
     safe_title = escape(title)
     safe_preheader = escape(preheader)
     safe_cta = escape(cta_label)
@@ -137,7 +140,11 @@ def build_due_date_alert_email(
     app_url: str,
 ) -> tuple[str, str]:
     name = escape(display_name or "hola")
-    when = "hoy" if days_left == 0 else (f"en {days_left} día" if days_left == 1 else f"en {days_left} días")
+    when = (
+        "hoy"
+        if days_left == 0
+        else (f"en {days_left} día" if days_left == 1 else f"en {days_left} días")
+    )
     subject = f"Recordatorio: {item_name} vence {when}"
     body = (
         f"Hola {name},<br/><br/>"
@@ -154,7 +161,9 @@ def build_due_date_alert_email(
     )
 
 
-def build_reactivation_email(display_name: str, days_inactive: int, app_url: str) -> tuple[str, str]:
+def build_reactivation_email(
+    display_name: str, days_inactive: int, app_url: str
+) -> tuple[str, str]:
     name = escape(display_name or "hola")
     subject = "Tu ciclo sigue corriendo — vuelve en 10 segundos"
     body = (
@@ -233,7 +242,8 @@ async def run_retention_sweep(
         # 1. Due-date alerts (loans due in 0..3 days)
         alerted = False
         for ln in loans:
-            due_str = str(ln.get("next_due_date") or "")[:10]
+            enriched_ln = enrich_loan(ln)
+            due_str = str(enriched_ln.get("next_due_date") or "")[:10]
             if len(due_str) != 10:
                 continue
             try:
@@ -270,7 +280,9 @@ async def run_retention_sweep(
                             await store.log_retention_email(user_id, "due_alert", period_key)
                         sent_count += 1
                         by_kind["due_alert"] += 1
-                        previews.append({"user_id": user_id, "kind": "due_alert", "subject": subject})
+                        previews.append(
+                            {"user_id": user_id, "kind": "due_alert", "subject": subject}
+                        )
                         alerted = True
                         break
         if alerted:
@@ -310,7 +322,9 @@ async def run_retention_sweep(
                 since = (today - timedelta(days=30)).isoformat()
                 recent = [m for m in movements if str(m.get("date") or "") >= since]
                 income = sum(int(m.get("amount") or 0) for m in recent if m.get("type") == "income")
-                expense = sum(int(m.get("amount") or 0) for m in recent if m.get("type") == "expense")
+                expense = sum(
+                    int(m.get("amount") or 0) for m in recent if m.get("type") == "expense"
+                )
                 subject, html = build_weekly_digest_email(
                     display_name,
                     "últimos 30 días",
@@ -337,7 +351,9 @@ async def run_retention_sweep(
                         await store.log_retention_email(user_id, "weekly_digest", period_key)
                     sent_count += 1
                     by_kind["weekly_digest"] += 1
-                    previews.append({"user_id": user_id, "kind": "weekly_digest", "subject": subject})
+                    previews.append(
+                        {"user_id": user_id, "kind": "weekly_digest", "subject": subject}
+                    )
             continue
 
         # 4. Gentle reactivation (no movement in >= 7 days)
@@ -369,7 +385,9 @@ async def run_retention_sweep(
                             await store.log_retention_email(user_id, "reactivation", period_key)
                         sent_count += 1
                         by_kind["reactivation"] += 1
-                        previews.append({"user_id": user_id, "kind": "reactivation", "subject": subject})
+                        previews.append(
+                            {"user_id": user_id, "kind": "reactivation", "subject": subject}
+                        )
 
     return {
         "ok": True,

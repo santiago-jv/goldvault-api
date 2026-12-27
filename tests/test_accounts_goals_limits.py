@@ -15,30 +15,21 @@ def test_six_instinct_accounts_and_goals_limits() -> None:
     headers = {"Authorization": f"Bearer {KEY_USER_A}"}
 
     # Seed ARQ at 0, Nu Bank at 1_000_000, Morse at 1470.12 USD
-    assert (
-        client.post(
-            "/api/v1/accounts",
-            headers=headers,
-            json={"name": "ARQ", "type": "bank", "currency": "COP", "balance": 0},
-        ).status_code
-        in {200, 201}
-    )
-    assert (
-        client.post(
-            "/api/v1/accounts",
-            headers=headers,
-            json={"name": "Nu Bank", "type": "bank", "currency": "COP", "balance": 1000000},
-        ).status_code
-        in {200, 201}
-    )
-    assert (
-        client.post(
-            "/api/v1/accounts",
-            headers=headers,
-            json={"name": "Morse", "type": "bank", "currency": "USD", "balance": 1470.12},
-        ).status_code
-        in {200, 201}
-    )
+    assert client.post(
+        "/api/v1/accounts",
+        headers=headers,
+        json={"name": "ARQ", "type": "bank", "currency": "COP", "balance": 0},
+    ).status_code in {200, 201}
+    assert client.post(
+        "/api/v1/accounts",
+        headers=headers,
+        json={"name": "Nu Bank", "type": "bank", "currency": "COP", "balance": 1000000},
+    ).status_code in {200, 201}
+    assert client.post(
+        "/api/v1/accounts",
+        headers=headers,
+        json={"name": "Morse", "type": "bank", "currency": "USD", "balance": 1470.12},
+    ).status_code in {200, 201}
 
     # #1 & #4: Create excluded savings account with notes
     viena = client.post(
@@ -255,7 +246,9 @@ def test_six_instinct_accounts_and_goals_limits() -> None:
         == 201
     )
 
-    s2 = client.get("/api/v1/summary?from=2026-12-10&to=2027-01-09", headers=headers).json()["summary"]
+    s2 = client.get("/api/v1/summary?from=2026-12-10&to=2027-01-09", headers=headers).json()[
+        "summary"
+    ]
     assert s2["pending_expense_total"] == 100000
     assert s2["pending_saving_total"] == 75000
     assert s2["upcoming_pending_expense_total"] == 50000
@@ -265,4 +258,3 @@ def test_six_instinct_accounts_and_goals_limits() -> None:
         (s2["total_liquid_balance"] - s2["savings_balance"]) - 150000 - 150000.0, 2
     )
     assert s2["real_available"] == expected_real
-

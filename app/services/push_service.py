@@ -8,6 +8,8 @@ from typing import Any
 
 from pywebpush import WebPushException, webpush  # type: ignore[import-untyped]
 
+from app.security.guardrails import validate_public_https_url
+
 logger = logging.getLogger("goldvault-api.push")
 
 _DEFAULT_VAPID_SUBJECT = "mailto:hola@goldvault.app"
@@ -89,6 +91,11 @@ async def dispatch_push_to_user(
             continue
         endpoint = str(sub.get("endpoint") or "")
         if not endpoint:
+            continue
+        try:
+            validate_public_https_url(endpoint)
+        except ValueError:
+            logger.warning("[push] Skipping unsafe push endpoint for user %s", user_id)
             continue
         outcome = await asyncio.to_thread(
             _send_web_push_sync, sub, payload_json, private_key, subject

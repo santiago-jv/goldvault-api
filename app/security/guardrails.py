@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
@@ -100,6 +102,49 @@ def sha256_hex(value: str) -> str:
 
 def constant_time_equal(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+_BLOCKED_OUTBOUND_HOSTS = frozenset({"localhost", "metadata.google.internal"})
+
+
+def validate_public_https_url(raw_url: str) -> str:
+    """Rejects non-HTTPS, credentialed, non-443, localhost, or private/link-local targets."""
+    cleaned = raw_url.strip()
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("Outbound URL must use https:// with a valid hostname.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Outbound URL must not contain embedded credentials.")
+    if parsed.port not in (None, 443):
+        raise ValueError("Outbound URL must use the default HTTPS port (443).")
+
+    host = parsed.hostname.lower().rstrip(".")
+    if (
+        host in _BLOCKED_OUTBOUND_HOSTS
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        raise ValueError("Outbound URL must target a public HTTPS host.")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host:
+            raise ValueError("Outbound URL must target a public HTTPS hostname.") from None
+        return cleaned
+
+    if (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise ValueError("Outbound URL must target a public HTTPS host.")
+    return cleaned
 
 
 def generate_secure_id(prefix: str) -> str:

@@ -30,31 +30,35 @@ goldvault-api/
 │   ├── validation/
 │   │   └── schemas.py                 # Strict Pydantic v2 models (extra="forbid") referencing domain StrEnums
 │   ├── services/
+│   │   ├── analytics_service.py       # PostHog event/exception capture
 │   │   ├── fx_service.py              # Live & historical USD/COP FX resolution
-│   │   └── ledger_service.py          # Atomic movement creation, balance effects, materialization & rollback
+│   │   ├── ledger_service.py          # Atomic movement creation, balance effects, materialization & rollback
+│   │   ├── push_service.py            # VAPID Web Push dispatch (SSRF-guarded)
+│   │   └── retention_service.py       # Daily Resend email digest & due-date alert sweep
 │   ├── api/
 │   │   ├── dependencies.py            # auth_guard, authenticate_request, parse_json_body, parse_query_model, today_iso
 │   │   ├── finance_helpers.py         # Pure math/date/cycle/loan-schedule/formatter helpers & webhook dispatch
 │   │   ├── router.py                  # Thin facade assembling all /api/v1 sub-routers + test compatibility re-exports
-│   │   └── routes/                    # Single-responsibility route modules (12 domain files)
+│   │   └── routes/                    # Single-responsibility route modules (13 domain files)
 │   │       ├── bootstrap_profile.py   # /bootstrap, /profile, /api-keys*
-│   │       ├── spaces.py              # /spaces*
-│   │       ├── accounts.py            # /accounts* (bank, savings, pocket, wallet, cash + adjustments)
+│   │       ├── spaces.py              # /spaces* (including DELETE with ?force=true)
+│   │       ├── accounts.py            # /accounts* (bank, savings, pocket, wallet, cash, excluded, notes + adjustments)
 │   │       ├── credit_cards.py        # /credit-cards* (+ payments)
-│   │       ├── loans.py               # /loans* (+ schedule, payments)
-│   │       ├── transfers.py           # /transfers (atomic debit + credit)
+│   │       ├── loans.py               # /loans* (+ equal_months & calendar_days schedule, payments)
+│   │       ├── transfers.py           # GET/POST /transfers (strict query validation + atomic debit/credit)
 │   │       ├── budgets.py             # /budgets*
 │   │       ├── recurring.py           # /recurring* (+ skip, pay)
-│   │       ├── fx_webhooks.py         # /fx, /webhooks*
-│   │       ├── summary.py             # /summary (custom cycle 10-9, carryover, debt, pockets/savings)
+│   │       ├── fx_webhooks.py         # /fx, /webhooks* (SSRF-guarded HTTPS)
+│   │       ├── summary.py             # /summary (real_available, custom cycle, carryover, debt, excluded/savings/pockets)
 │   │       ├── movements.py           # /movements* (+ batch, idempotency, dry_run, installments)
-│   │       └── goals.py               # /goals*
+│   │       ├── goals.py               # /goals* (account/manual/movements tracking modes)
+│   │       └── growth.py              # /feedback, /push/* (VAPID), /internal/retention/run (CRON_SECRET)
 │   ├── data/
 │   │   └── supabase_store.py          # SupabaseStore implementing GoldVaultStore + legacy CHECK codec + StorePersistenceError
 │   ├── mcp/
-│   │   └── server.py                  # Streamable HTTP MCP handler (34 tools dispatching internally to /api/v1)
+│   │   └── server.py                  # Streamable HTTP MCP handler (37 tools dispatching internally to /api/v1)
 │   ├── security/
-│   │   └── guardrails.py              # OWASP headers, CORS, rate limiter, 32 KB body ceiling, SHA-256 key hashing
+│   │   └── guardrails.py              # OWASP headers, SSRF URL validator, CORS, rate limiter, 32 KB body ceiling, SHA-256 key hashing
 │   └── ui/
 │       └── docs_page.py               # Self-contained English HTML docs page
 ├── migrations/                        # Idempotent PostgreSQL SQL migrations for Supabase
@@ -77,11 +81,12 @@ goldvault-api/
    - Keep business orchestration (balance mutations, FX conversion, idempotency, rollback) in `app/services/`, never inline inside route handlers.
    - Depend on the narrowest ISP protocol from `app/types.py` (`FxStore`, `WebhookStore`, `AccountStore`, etc.) when writing helpers/services.
    - Use `parse_json_body`, `parse_query_model`, `auth_guard`, and `today_iso` from `app/api/dependencies.py`.
-3. **Accounting & Security Invariants**:
-   - **Mandatory expense origin**: Every `expense` movement MUST specify `account` (bank/savings/pocket/wallet/cash) or `credit_card`.
-   - **Atomic writes**: Persist the movement record FIRST, then mutate balances, and execute compensating rollbacks on any failure so a failed write NEVER leaves partial debits or credits.
+3. **Accounting & Security Invariants** (canonical list: `.agents/rules/financial-business-rules.md`):
+   - **`real_available` (`Disponible real`)**: Liquid non-savings/non-excluded COP balance minus all open pending expenses (in-cycle + upcoming), scheduled cycle loan installments, and positive credit card debt.
+   - **Mandatory expense origin**: Every `expense` movement and `recurring` template MUST specify `account` (bank/savings/pocket/wallet/cash) or `credit_card`. Non-expense movements without origin remain `account: null`.
+   - **Atomic writes & signed adjustments**: Persist the movement record FIRST, then mutate balances, with compensating rollbacks on failure. `PATCH /accounts/{id}` balance changes record an auditable `adjustment` movement by default (`record_adjustment: true`) preserving exact signed centavos (`_gv_adj_delta` → `signed_amount`, stripped in `/movements` and `/bootstrap`).
    - **Non-inflation rules**: `transfer`, `adjustment`, `card_payment`, and `loan_payment` are NEVER counted as `income` or `expense`.
-   - **Strict tenant isolation**: Every store query MUST filter by authenticated `auth.user_id`. Never trust client-supplied `user_id`.
+   - **Strict tenant isolation & SSRF defense**: Every store query MUST filter by authenticated `auth.user_id`. Never trust client-supplied `user_id`. Outbound URLs (webhooks, Web Push endpoints) MUST pass `validate_public_https_url`.
    - **OpenAPI parity**: Any new Pydantic request/query model MUST be registered in `app/main.py` (`_OPENAPI_SCHEMA_MODELS`, `_REQUEST_BODY_MODELS`, `_QUERY_MODELS`) so `/openapi.json` has zero dangling `$ref`s.
 4. **Language Policy**:
    - Code, comments, identifiers, commits, OpenAPI, `/docs`, `README.md`, and `.agents/` are strictly **English**.
@@ -120,6 +125,6 @@ curl -fsSI https://goldvault-api.vercel.app/skill.md
 
 ## 6. Modular Rules & Runbooks
 
-- Rules: `.agents/rules/architecture-and-solid.md`, `.agents/rules/ledger-and-api-contract.md`, `.agents/rules/git-signing-and-deploy.md`
+- Rules: `.agents/rules/financial-business-rules.md`, `.agents/rules/architecture-and-solid.md`, `.agents/rules/ledger-and-api-contract.md`, `.agents/rules/git-signing-and-deploy.md`
 - Runbooks: `.agents/skills/deploy-and-verify/SKILL.md`, `.agents/skills/db-migration/SKILL.md`
 - Proactive Agent Skill: `skills/goldvault-agent/SKILL.md`

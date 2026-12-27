@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 # Single source of truth for API runtime version and domain defaults.
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 DEFAULT_USD_COP_RATE = 4200.0
 DEFAULT_SPACE_ID = "space_main"
 DEFAULT_SPACE_NAME = "Personal"

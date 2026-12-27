@@ -23,9 +23,7 @@ from app.types import AccountRecord, GoalRecord
 from app.validation.schemas import CreateGoalInput, PatchGoalInput, UpsertGoalInput, is_safe_id
 
 
-def _resolve_linked_account(
-    ref: str | None, accounts: list[AccountRecord]
-) -> AccountRecord | None:
+def _resolve_linked_account(ref: str | None, accounts: list[AccountRecord]) -> AccountRecord | None:
     clean = (ref or "").strip()
     if not clean:
         return None
@@ -52,7 +50,10 @@ def _enrich_goal(
 
     if linked_acct is not None:
         bal = float(linked_acct.get("balance", 0))
-        if str(linked_acct.get("currency") or CurrencyCode.COP).upper() == CurrencyCode.USD and fx_rate:
+        if (
+            str(linked_acct.get("currency") or CurrencyCode.COP).upper() == CurrencyCode.USD
+            and fx_rate
+        ):
             bal = bal * fx_rate
         saved_val: float | int = round(max(0.0, bal), 2)
         tracking_mode = "account"
@@ -102,9 +103,7 @@ def create_goals_router() -> APIRouter:
         has_usd = any(
             str(a.get("currency") or CurrencyCode.COP).upper() == CurrencyCode.USD for a in accounts
         )
-        fx_rate = (
-            await resolve_usd_cop_rate(store, auth.user_id, today_iso()) if has_usd else None
-        )
+        fx_rate = await resolve_usd_cop_rate(store, auth.user_id, today_iso()) if has_usd else None
 
         saved_by_goal: dict[str, int] = {}
         pending_by_goal: dict[str, int] = {}
@@ -260,7 +259,9 @@ def create_goals_router() -> APIRouter:
         if "saved" in fields_set:
             updated["saved"] = round(float(parsed.saved), 2) if parsed.saved is not None else None
         if {"linked_account_id", "account"} & fields_set:
-            linked_ref = parsed.linked_account_id if "linked_account_id" in fields_set else parsed.account
+            linked_ref = (
+                parsed.linked_account_id if "linked_account_id" in fields_set else parsed.account
+            )
             if linked_ref:
                 linked_acct = _resolve_linked_account(linked_ref, accounts)
                 if linked_acct is None:

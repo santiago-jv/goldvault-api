@@ -42,9 +42,7 @@ def sanitize_movement_for_client(mv: MovementRecord) -> MovementRecord:
             with contextlib.suppress(TypeError, ValueError):
                 adj_delta = round(float(inst[_ADJ_DELTA_KEY]), 2)
         if _CARD_DELTA_KEY in inst or _ADJ_DELTA_KEY in inst:
-            cleaned = {
-                k: v for k, v in inst.items() if k not in {_CARD_DELTA_KEY, _ADJ_DELTA_KEY}
-            }
+            cleaned = {k: v for k, v in inst.items() if k not in {_CARD_DELTA_KEY, _ADJ_DELTA_KEY}}
             out["installments"] = cleaned or None
     orig_amt = out.get("orig_amount")
     if out.get("type") == MovementType.ADJUSTMENT:

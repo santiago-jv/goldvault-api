@@ -128,8 +128,9 @@ async def test_retention_sweep_respects_opt_out_and_due_date_priority() -> None:
             "space_id": "space_main",
             "name": "Libre Inversión Nu",
             "principal": 1000000,
+            "balance": 1000000,
             "cuota": 120000,
-            "next_due_date": "2026-12-22",
+            "first_due_date": "2026-12-22",
         }
     )
 

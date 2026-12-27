@@ -87,7 +87,9 @@ def create_accounts_router() -> APIRouter:
             "balance": round(parsed.balance, 2),
             "annual_rate": float(resolved_rate) if resolved_rate is not None else None,
             "excluded": bool(parsed.excluded),
-            "notes": parsed.notes.strip() if isinstance(parsed.notes, str) and parsed.notes.strip() else None,
+            "notes": parsed.notes.strip()
+            if isinstance(parsed.notes, str) and parsed.notes.strip()
+            else None,
             "balance_as_of": parsed.balance_as_of or today_iso(),
         }
         saved = await store.upsert_account(acct_rec)
